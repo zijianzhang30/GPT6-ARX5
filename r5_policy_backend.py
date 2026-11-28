@@ -43,6 +43,10 @@ class R5PoweredHoldFault(R5ExecutionFault):
     """Task remains faulted while independent supervision maintains hold."""
 
 
+class R5StaleCartesianPlan(ValueError):
+    """Measured joints changed before dispatch while the planned hold target remained valid."""
+
+
 class R5PolicyBackend:
     def __init__(self, client, vision_check, *, clock=time.monotonic, sleep=time.sleep,
                  minimum_cartesian_command_step_deg=0., retain_settle_fault_hold=False,
@@ -540,10 +544,16 @@ class R5PolicyBackend:
             raise ValueError('Timed trajectory transport is not deployed')
         start = np.degrees(plan['start_joint_positions_rad']).tolist()
         measured_start = np.degrees(plan['planning_measured_joint_positions_rad']).tolist()
-        if not vector(measured_start) or max(abs(a-b) for a, b in zip(measured_start, state['joints_deg'])) > .05:
-            raise ValueError('Robot changed during Cartesian planning; replan from fresh state')
         if max(abs(a-b) for a, b in zip(start, state['command_deg'])) > .05:
             raise ValueError('Held command differs from path start; cannot jump to the measured pose')
+        if not vector(measured_start):
+            raise ValueError('Invalid measured joint positions at Cartesian planning start')
+        drift = np.abs(np.subtract(measured_start, state['joints_deg']))
+        joint = int(np.argmax(drift))
+        if drift[joint] > .05:
+            raise R5StaleCartesianPlan(
+                f'Robot changed during Cartesian planning (J{joint+1} drift {drift[joint]:.6f} deg, '
+                'limit 0.05 deg). Obtain a fresh observation and replan.')
         amplitude = max(abs(a-b) for a, b in zip(points[-1], start))
         self._validate_cartesian_amplitude(amplitude)
         PolicyTrajectory(start, points, plan['relative_times_s'],

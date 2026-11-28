@@ -10,7 +10,7 @@ import threading
 from jsonschema import Draft202012Validator
 
 import r5_cartesian  # Installs the vendored GPT-Policy import path.
-from r5_policy_backend import R5ExecutionFault, R5PoweredHoldFault
+from r5_policy_backend import R5ExecutionFault, R5PoweredHoldFault, R5StaleCartesianPlan
 from visual_control import validate_action
 from gpt_policy.harness.models import AgentContext
 from gpt_policy.harness.protocol import instructions
@@ -161,19 +161,35 @@ class DualCartesianBackend:
         return ToolExecutor(self.catalog, ARMS, self, None)
 
     def _parallel(self, callbacks):
-        barrier = threading.Barrier(len(callbacks))
+        dispatch_released = threading.Event()
+        barrier = threading.Barrier(len(callbacks), action=dispatch_released.set)
         results = {}
+        rejection = None
         with ThreadPoolExecutor(max_workers=len(callbacks)) as pool:
             futures = {pool.submit(callback, barrier): side for side, callback in callbacks.items()}
             try:
                 for future in as_completed(futures):
-                    results[futures[future]] = future.result()
+                    try:
+                        results[futures[future]] = future.result()
+                    except R5StaleCartesianPlan as exc:
+                        if dispatch_released.is_set():
+                            raise
+                        rejection = rejection or exc
+                        barrier.abort()
+                    except threading.BrokenBarrierError:
+                        # A stale plan cancels dispatch for its peer. Other worker
+                        # errors still follow the protective stop path below.
+                        if rejection is None:
+                            raise
             except BaseException as exc:
                 barrier.abort()
                 if isinstance(exc, R5PoweredHoldFault) and len(callbacks) == 1:
                     self.retain_stationary_faults(str(exc))
                     raise
                 self.abort('Paired execution interrupted: ' + str(exc))
+        if rejection is not None:
+            self.check()
+            raise rejection
         return results
 
     def execute(self, name, arguments):

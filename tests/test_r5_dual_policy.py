@@ -45,6 +45,35 @@ class DualTests(unittest.TestCase):
             self.assertFalse(any(action in ('resume', 'target', 'policy_trajectory')
                                  for action, _ in client.commands))
 
+    def test_final_preflight_drift_preserves_hold_before_single_or_paired_dispatch(self):
+        backend = self.robots['right'].backend
+        preview = backend.preview_timed_trajectory
+
+        def preview_then_drift(plan):
+            preview(plan)
+            self.clients['right'].current['joints_deg'][0] += .1
+
+        for moving in (('right',), ARMS):
+            with self.subTest(moving=moving):
+                self.initial = self.robot.state()
+                target = {side: self.target(side) if side in moving else None for side in ARMS}
+                guards = {side: robot.backend.guard.snapshot() for side, robot in self.robots.items()}
+                with patch.object(backend, 'preview_timed_trajectory', side_effect=preview_then_drift):
+                    with self.assertRaisesRegex(ValueError, 'Robot changed during Cartesian planning'):
+                        self.robot.execute('move_to', {'target': target, 'note': 'Fixture drift'})
+                self.assertIsNone(self.robot.fault)
+                for side, robot in self.robots.items():
+                    self.assertIsNone(robot.backend.fault)
+                    self.assertFalse(robot.backend.consumed)
+                    self.assertEqual(robot.backend.guard.snapshot(), guards[side])
+                    self.assertEqual(self.clients[side].current['control_state'], 'holding')
+                    self.assertTrue(all(action == 'heartbeat' for action, _ in self.clients[side].commands))
+
+        self.initial = self.robot.state()
+        result = self.robot.execute('move_to', {
+            'target': {side: self.target(side) for side in ARMS}, 'note': 'Replanned from fresh state'})
+        self.assertEqual(set(result['arms']), set(ARMS))
+
     def test_paired_motion_dispatches_both_and_reports_residuals(self):
         result = self.robot.execute('move_to', {'target': {side: self.target(side) for side in ARMS},
                                                'note': 'Fixture'})
