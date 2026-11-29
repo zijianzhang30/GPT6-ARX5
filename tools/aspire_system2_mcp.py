@@ -15,11 +15,15 @@ from aspire_review import (ARM_FRAMES, CAMERAS, HOST_TIMEOUT_S, MAX_REQUEST_BYTE
 from workbench_arms import ARM_CHANNELS, PROFILE_WORKBENCH_ARM
 
 PROTOCOL_VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')
-TASK_INSTRUCTION = ('Use the selected workbench arm to sweep three blocks into the fixed dustpan. '
-                    'Verify the channel and frame in live feedback. Use the three live RGB views '
-                    'and verify the final result visually with the brush withdrawn.')
+DEFAULT_TASK = 'L3-04'
+TASK_INSTRUCTIONS = {
+    'L3-04': ('Use the selected workbench arm to sweep three blocks into the fixed dustpan. '
+              'Verify the channel and frame in live feedback. Use the three live RGB views '
+              'and verify the final result visually with the brush withdrawn.'),
+    'L1-03': 'Use the physical left arm to hang the hat on the lowest rod through its head opening.',
+}
 TOOL_DESCRIPTIONS = {
-    'r5_task': 'Read the L3-04 task and physical arm roles.',
+    'r5_task': 'Read the configured task and physical arm roles.',
     'get_capability_graph': 'Read available tools and station capabilities.',
     'observe': 'Read fresh RGB views, measured TCP poses and gripper telemetry.',
     'cap_move_to_pose': 'Request one reviewed TCP pose for the active arm, in its base frame, metres and WXYZ.',
@@ -99,7 +103,7 @@ def tool_result(data, cameras):
             'isError': not data.get('ok') or 'observation_error' in data}
 
 
-def call_tool(path, name, arguments, allow_motion):
+def call_tool(path, name, arguments, allow_motion, *, task=DEFAULT_TASK):
     if name in ('r5_task', 'get_capability_graph'):
         if arguments:
             raise ValueError(f'{name} takes no arguments')
@@ -109,8 +113,8 @@ def call_tool(path, name, arguments, allow_motion):
                      and arm in ARM_CHANNELS and host.get('motion_frame') == ARM_FRAMES[arm])
         motion = connected and allow_motion and host.get('motion_enabled') is True
         if name == 'r5_task':
-            return tool_result({'ok': True, 'task': 'L3-04', 'station': 'physical_arx_r5',
-                                'instruction': TASK_INSTRUCTION,
+            return tool_result({'ok': True, 'task': task, 'station': 'physical_arx_r5',
+                                'instruction': TASK_INSTRUCTIONS[task],
                                 'manipulation_arms': [arm] if motion else []}, ())
         return tool_result({'ok': True, 'station': 'physical_arx_r5', 'camera_mode': 'rgb',
                             'host_connected': connected, 'motion_tools_exposed': motion,
@@ -247,7 +251,7 @@ def serve_legacy(source, destination, allow_motion):
             request.reply.set_result(response)
 
 
-def rpc(message, path, allow_motion):
+def rpc(message, path, allow_motion, *, task=DEFAULT_TASK):
     method = message.get('method')
     if 'id' not in message and isinstance(method, str) and method.startswith('notifications/'):
         return None
@@ -268,7 +272,7 @@ def rpc(message, path, allow_motion):
         try:
             if not isinstance(arguments, dict):
                 raise ValueError('Tool arguments must be an object')
-            result = call_tool(path, name, arguments, allow_motion)
+            result = call_tool(path, name, arguments, allow_motion, task=task)
         except ValueError as exc:
             result = tool_result(failure('rejected', str(exc)), ())
     else:
@@ -279,6 +283,8 @@ def rpc(message, path, allow_motion):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--socket', type=Path, required=True)
+    parser.add_argument('--task', choices=tuple(TASK_INSTRUCTIONS), default=DEFAULT_TASK,
+                        help='Task metadata returned by r5_task (default: %(default)s)')
     parser.add_argument('--allow-motion', action='store_true', help='Expose motion tools when the host also enables them')
     parser.add_argument('--bridge-legacy-to', type=Path,
                         help='Serve the new convention in front of a running v1 review socket')
@@ -295,7 +301,7 @@ def main():
         except ValueError:
             response = {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': 'Invalid JSON-RPC message'}}
         else:
-            response = rpc(message, socket_path, args.allow_motion)
+            response = rpc(message, socket_path, args.allow_motion, task=args.task)
         if response is not None:
             print(json.dumps(response, ensure_ascii=False, allow_nan=False), flush=True)
 

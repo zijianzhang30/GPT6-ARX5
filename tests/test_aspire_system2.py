@@ -1,5 +1,6 @@
 """Exercise the System 2 wire and guarded host adapter with no hardware."""
 from concurrent.futures import ThreadPoolExecutor
+from io import StringIO
 import json
 from pathlib import Path
 import queue
@@ -10,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from aspire_review import AspireRequest, AspireReview, review_socket
-from tools.aspire_system2_mcp import LegacyReview, host_call, list_tools, rpc
+from tools.aspire_system2_mcp import LegacyReview, host_call, list_tools, main, rpc
 
 
 def pose_request(observation_id, frame='right_base', arm='right'):
@@ -151,6 +152,36 @@ class AspireReviewTests(unittest.TestCase):
 
 
 class StdioTests(unittest.TestCase):
+    def test_task_option_changes_only_task_metadata(self):
+        requests = [
+            {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'r5_task'}},
+            {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'get_capability_graph'}},
+        ]
+        path = Path('/unused/aspire.sock')
+        host = {'ok': True, 'protocol': 2, 'motion_arm': 'left',
+                'motion_frame': 'left_base', 'motion_enabled': True}
+        results = []
+        for extra in ([], ['--task', 'L1-03']):
+            stdout = StringIO()
+            with patch('sys.argv', ['arx-r5', '--socket', str(path), *extra]), \
+                 patch('sys.stdin', StringIO('\n'.join(map(json.dumps, requests)))), \
+                 patch('sys.stdout', stdout), \
+                 patch('tools.aspire_system2_mcp.host_call', return_value=host) as mock_host:
+                main()
+            self.assertEqual([entry.args for entry in mock_host.call_args_list], [(path, 'capabilities', {})] * 2)
+            results.append([json.loads(line)['result']['structuredContent'] for line in stdout.getvalue().splitlines()])
+        (sweep, default_capabilities), (hat, hat_capabilities) = results
+        self.assertEqual(sweep['task'], 'L3-04')
+        self.assertIn('sweep three blocks into the fixed dustpan', sweep['instruction'])
+        self.assertEqual(hat, {
+            **sweep, 'task': 'L1-03',
+            'instruction': 'Use the physical left arm to hang the hat on the lowest rod through its head opening.',
+        })
+        self.assertEqual(hat_capabilities, default_capabilities)
+        self.assertEqual(hat['manipulation_arms'], [])
+        self.assertIs(hat_capabilities['depth_backprojection'], False)
+        self.assertIs(hat_capabilities['motion_tools_exposed'], False)
+
     def test_queued_timeout_cancels_undispatched_request(self):
         with TemporaryDirectory(dir='/tmp') as temporary:
             address = Path(temporary) / 'review.sock'

@@ -7,6 +7,21 @@ command for `tools/held_policy_review.py`. The host uses its existing camera,
 observation age, IK, motion budget, tracking and hardware supervision checks.
 The branch has been tested with a mock host.
 
+## L1-03 — Hang the visor
+
+Keep the existing host setup and supervision below. In the MCP client's stdio
+arguments, add `--task L1-03` alongside the existing socket option. This only
+changes what `r5_task` describes; it does not switch the arm, enable motion, or
+change any limit or approval. With no `--task` option, L3-04 remains the default.
+
+Before enabling motion, call `r5_task`, `get_capability_graph`, and `observe` in
+the read-only session. Confirm L1-03, the physically mapped left arm, its
+`left_base` frame, and three fresh RGB views. Do not move the right arm. Use the
+[copyable supervised evaluation prompt](ASPIRE_L1_03_REAL_EVAL_PROMPT.md) and the
+[sim-derived qualitative skill](../skills/arx-r5-tabletop-tasks/references/l1-03-sim-hat-skill-v1.md).
+Neither contains a trajectory or requires depth, calibration, or image-to-3D.
+The skill has not been validated on hardware.
+
 ## Connect in observation mode
 
 1. Follow the [current host workflow](../skills/arx-r5-tabletop-tasks/references/common-execution.md)
