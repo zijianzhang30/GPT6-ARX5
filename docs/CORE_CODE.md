@@ -19,7 +19,7 @@
 
 统计工具只需要 Python 标准库。机器人控制所需依赖、SDK 路径及原生编译说明见根目录 README、`requirements-policy.txt`、`native_live/CMakeLists.txt` 和 `docs/SDK_AUDIT.md`。`vendor/GPT-Policy-main/` 保留既有上游来源与许可证。厂商 SDK 库、相机驱动及本机编译产物需要单独安装；本次源码同步不提供这些二进制。
 
-本机物理左臂为 `2088335E5931 → can0 → 8765`，物理右臂为 `208833765931 → can1 → 8766`；具体前提见[CAN 映射](../skills/arx-r5-tabletop-tasks/references/can-mapping.md)。在其他机器上应核对设备序列号、接线、路径和接口，不能只按旧设备编号启动。SDK 连接可能使能并初始化回零，实际操作须遵循技能中的现场确认与恢复流程。
+本机物理左臂为 `208833765931 → can1 → 8766`，物理右臂为 `2088335E5931 → can0 → 8765`；具体前提见[CAN 映射](../skills/arx-r5-tabletop-tasks/references/can-mapping.md)。在其他机器上应核对设备序列号、接线、路径和接口，不能只按旧设备编号启动。SDK 连接可能使能并初始化回零，实际操作须遵循技能中的现场确认与恢复流程。
 
 旧实验坐标配置和本机证据路径仅作历史参考，不代表通用标定或可直接执行的任务脚本。用户本轮 prompt 和新观察决定任务对象、初态与验收标准。
 

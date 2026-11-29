@@ -16,7 +16,9 @@ change any limit or approval. With no `--task` option, L3-04 remains the default
 
 Before enabling motion, call `r5_task`, `get_capability_graph`, and `observe` in
 the read-only session. Confirm L1-03, the physically mapped left arm, its
-`left_base` frame, and three fresh RGB views. Do not move the right arm. Use the
+`left_base` frame, and three fresh RGB views. Verify the arm and wrist routing
+against the [current station wiring table](../skills/arx-r5-tabletop-tasks/references/can-mapping.md).
+Do not move the right arm. Use the
 [copyable supervised evaluation prompt](ASPIRE_L1_03_REAL_EVAL_PROMPT.md) and the
 [sim-derived qualitative skill](../skills/arx-r5-tabletop-tasks/references/l1-03-sim-hat-skill-v1.md).
 Neither contains a trajectory or requires depth, calibration, or image-to-3D.
