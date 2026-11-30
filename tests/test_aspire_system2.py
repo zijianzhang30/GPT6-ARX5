@@ -152,6 +152,87 @@ class AspireReviewTests(unittest.TestCase):
 
 
 class StdioTests(unittest.TestCase):
+    @staticmethod
+    def bottle_rpc(method, *, name=None, arguments=None, allow_motion=True):
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': method}
+        if name is not None:
+            request['params'] = {'name': name, 'arguments': arguments or {}}
+        return rpc(request, Path('/unused/aspire.sock'), allow_motion, task='L3-01')['result']
+
+    def test_bottle_read_only_reports_selected_right_arm_without_motion(self):
+        host = {'ok': True, 'protocol': 2, 'motion_arm': 'right',
+                'motion_frame': 'right_base', 'motion_enabled': True}
+        with patch('tools.aspire_system2_mcp.host_call', return_value=host) as transport:
+            task = self.bottle_rpc('tools/call', name='r5_task', allow_motion=False)['structuredContent']
+            graph = self.bottle_rpc('tools/call', name='get_capability_graph',
+                                    allow_motion=False)['structuredContent']
+            tools = self.bottle_rpc('tools/list', allow_motion=False)['tools']
+        self.assertEqual(transport.call_count, 2)
+        self.assertEqual(task['task'], 'L3-01')
+        self.assertEqual(task['manipulation_arms'], [])
+        self.assertEqual(task['required_motion_arm'], 'right')
+        self.assertEqual(task['host_selected_arm'], 'right')
+        self.assertEqual(graph['host_selected_frame'], 'right_base')
+        self.assertEqual(graph['arm_channels']['right'], 'can0')
+        self.assertFalse(graph['depth_backprojection'])
+        self.assertFalse(graph['collision_checked'])
+        self.assertFalse(graph['motion_tools_exposed'])
+        self.assertEqual({tool['name'] for tool in tools}, {'observe', 'r5_task', 'get_capability_graph'})
+
+    def test_bottle_advertises_motion_only_on_enabled_right_host(self):
+        right = {'ok': True, 'protocol': 2, 'motion_arm': 'right',
+                 'motion_frame': 'right_base', 'motion_enabled': True}
+        for bad_host in ({**right, 'motion_arm': 'left', 'motion_frame': 'left_base'},
+                         {**right, 'motion_frame': 'left_base'}, {**right, 'motion_enabled': False},
+                         {'ok': False, 'status': 'not_dispatched'}):
+            with self.subTest(host=bad_host), patch('tools.aspire_system2_mcp.host_call',
+                                                   return_value=bad_host) as transport:
+                advertised = self.bottle_rpc('tools/list')['tools']
+                self.assertEqual(len(advertised), 3)
+                self.assertFalse(self.bottle_rpc('tools/call', name='get_capability_graph')
+                                 ['structuredContent']['motion_tools_exposed'])
+                denied = self.bottle_rpc('tools/call', name='cap_set_gripper',
+                                         arguments=gripper_request('1').arguments)
+                self.assertTrue(denied['isError'])
+                self.assertIn('motion-enabled host', denied['structuredContent']['message'])
+                self.assertEqual([call.args[1] for call in transport.call_args_list], ['capabilities'] * 3)
+        with patch('tools.aspire_system2_mcp.host_call', return_value=right):
+            tools = {tool['name']: tool['inputSchema']['properties'] for tool in
+                     self.bottle_rpc('tools/list')['tools']}
+            task = self.bottle_rpc('tools/call', name='r5_task')['structuredContent']
+        self.assertEqual(task['manipulation_arms'], ['right'])
+        self.assertEqual(tools['cap_move_to_pose']['arm'], {'const': 'right'})
+        self.assertEqual(tools['cap_set_gripper']['arm'], {'const': 'right'})
+        self.assertEqual(tools['cap_move_to_pose']['target_pose']['properties']['frame'],
+                         {'const': 'right_base'})
+
+    def test_bottle_rejects_left_and_non_right_frames_before_any_host_call(self):
+        with patch('tools.aspire_system2_mcp.host_call') as transport:
+            for name, arguments in (
+                    ('cap_move_to_pose', pose_request('1', 'left_base', 'left').arguments),
+                    ('cap_move_to_pose', pose_request('1', 'world').arguments),
+                    ('cap_move_to_pose', pose_request('1', 'left_base').arguments),
+                    ('cap_set_gripper', {**gripper_request('1').arguments, 'arm': 'left'})):
+                with self.subTest(name=name, arguments=arguments):
+                    denied = self.bottle_rpc('tools/call', name=name, arguments=arguments)
+                    self.assertTrue(denied['isError'])
+                    self.assertEqual(denied['structuredContent']['status'], 'rejected')
+            transport.assert_not_called()
+
+    def test_bottle_forwards_exactly_one_right_request_and_does_not_retry_unknown_result(self):
+        right = {'ok': True, 'protocol': 2, 'motion_arm': 'right',
+                 'motion_frame': 'right_base', 'motion_enabled': True}
+        arguments = pose_request('7').arguments
+        with patch('tools.aspire_system2_mcp.host_call', side_effect=[
+                right, {'ok': False, 'status': 'outcome_unknown'}]) as transport:
+            result = self.bottle_rpc('tools/call', name='cap_move_to_pose', arguments=arguments)
+        self.assertTrue(result['isError'])
+        self.assertEqual(result['structuredContent']['status'], 'outcome_unknown')
+        path = Path('/unused/aspire.sock')
+        self.assertEqual([call.args for call in transport.call_args_list], [
+            (path, 'capabilities', {}), (path, 'v2.cap_move_to_pose', arguments),
+        ])
+
     def test_task_option_changes_only_task_metadata(self):
         requests = [
             {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'r5_task'}},

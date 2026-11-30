@@ -21,7 +21,11 @@ TASK_INSTRUCTIONS = {
               'Verify the channel and frame in live feedback. Use the three live RGB views '
               'and verify the final result visually with the brush withdrawn.'),
     'L1-03': 'Use the physical left arm to hang the hat on the lowest rod through its head opening.',
+    'L3-01': ('With the bottle body fixed to the table, use only the physical right arm to '
+              'unscrew the cap and lift the separated cap 3–5 cm from the opening while retaining it. '
+              'Keep the physical left arm stationary.'),
 }
+TASK_REQUIRED_ARM = {'L3-01': 'right'}
 TOOL_DESCRIPTIONS = {
     'r5_task': 'Read the configured task and physical arm roles.',
     'get_capability_graph': 'Read available tools and station capabilities.',
@@ -103,21 +107,33 @@ def tool_result(data, cameras):
             'isError': not data.get('ok') or 'observation_error' in data}
 
 
+def motion_capability(path, allow_motion, task):
+    host = host_call(path, 'capabilities', {})
+    arm = host.get('motion_arm')
+    if (host.get('ok') is not True or host.get('protocol') != 2 or not isinstance(arm, str)
+            or arm not in ARM_CHANNELS or host.get('motion_frame') != ARM_FRAMES[arm]):
+        return None, False
+    required_arm = TASK_REQUIRED_ARM.get(task)
+    return arm, (allow_motion and host.get('motion_enabled') is True
+                 and (required_arm is None or arm == required_arm))
+
+
 def call_tool(path, name, arguments, allow_motion, *, task=DEFAULT_TASK):
+    required_arm = TASK_REQUIRED_ARM.get(task)
     if name in ('r5_task', 'get_capability_graph'):
         if arguments:
             raise ValueError(f'{name} takes no arguments')
-        host = host_call(path, 'capabilities', {})
-        arm = host.get('motion_arm')
-        connected = (host.get('ok') is True and host.get('protocol') == 2
-                     and arm in ARM_CHANNELS and host.get('motion_frame') == ARM_FRAMES[arm])
-        motion = connected and allow_motion and host.get('motion_enabled') is True
+        arm, motion = motion_capability(path, allow_motion, task)
+        task_guard = ({
+            'required_motion_arm': required_arm, 'required_motion_frame': ARM_FRAMES[required_arm],
+            'host_selected_arm': arm, 'host_selected_frame': ARM_FRAMES.get(arm),
+        } if required_arm else {})
         if name == 'r5_task':
             return tool_result({'ok': True, 'task': task, 'station': 'physical_arx_r5',
-                                'instruction': TASK_INSTRUCTIONS[task],
+                                'instruction': TASK_INSTRUCTIONS[task], **task_guard,
                                 'manipulation_arms': [arm] if motion else []}, ())
         return tool_result({'ok': True, 'station': 'physical_arx_r5', 'camera_mode': 'rgb',
-                            'host_connected': connected, 'motion_tools_exposed': motion,
+                            'host_connected': arm is not None, 'motion_tools_exposed': motion, **task_guard,
                             'motion_arm': arm if motion else None,
                             'motion_frame': ARM_FRAMES[arm] if motion else None,
                             'arm_channels': ARM_CHANNELS, 'arm_frames': ARM_FRAMES,
@@ -139,6 +155,16 @@ def call_tool(path, name, arguments, allow_motion, *, task=DEFAULT_TASK):
     arm = arguments.get('arm')
     if not isinstance(arm, str) or arm not in ARM_CHANNELS:
         raise ValueError('Explicit arm=left or arm=right is required')
+    if required_arm:
+        if arm != required_arm:
+            raise ValueError(f'{task} requires the physical {required_arm} arm')
+        if name == 'cap_move_to_pose':
+            pose = arguments.get('target_pose')
+            if not isinstance(pose, dict) or pose.get('frame') != ARM_FRAMES[required_arm]:
+                raise ValueError(f'{task} requires frame={ARM_FRAMES[required_arm]}')
+        _, motion = motion_capability(path, allow_motion, task)
+        if not motion:
+            raise ValueError(f'{task} requires a motion-enabled host selecting the physical {required_arm} arm')
     data = host_call(path, MOTION_WIRE_PREFIX + name, arguments)
     if data.get('ok') and not valid_observation(data.get('observation')):
         data = failure('outcome_unknown', 'Post-action observation does not identify each arm channel and base frame')
@@ -266,7 +292,12 @@ def rpc(message, path, allow_motion, *, task=DEFAULT_TASK):
     elif method == 'ping':
         result = {}
     elif method == 'tools/list':
-        result = {'tools': list_tools(allow_motion)}
+        required_arm = TASK_REQUIRED_ARM.get(task)
+        if required_arm and allow_motion:
+            _, motion = motion_capability(path, allow_motion, task)
+            result = {'tools': list_tools(motion, required_arm)}
+        else:
+            result = {'tools': list_tools(allow_motion)}
     elif method == 'tools/call':
         name, arguments = params.get('name'), params.get('arguments', {})
         try:
@@ -284,7 +315,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--socket', type=Path, required=True)
     parser.add_argument('--task', choices=tuple(TASK_INSTRUCTIONS), default=DEFAULT_TASK,
-                        help='Task metadata returned by r5_task (default: %(default)s)')
+                        help='Select task metadata and any task-specific arm guard (default: %(default)s)')
     parser.add_argument('--allow-motion', action='store_true', help='Expose motion tools when the host also enables them')
     parser.add_argument('--bridge-legacy-to', type=Path,
                         help='Serve the new convention in front of a running v1 review socket')

@@ -24,6 +24,21 @@ Do not move the right arm. Use the
 Neither contains a trajectory or requires depth, calibration, or image-to-3D.
 The skill has not been validated on hardware.
 
+## L3-01 — Unscrew the cap from a fixed bottle
+
+Follow the [L3-01 operator setup and copyable prompt](ASPIRE_L3_01_REAL_EVAL_PROMPT.md).
+For this task select the **physical right** working arm (`--working-arm right`
+when using `--aspire-socket`) and add `--task L3-01` to the MCP client's
+stdio arguments. The MCP adapter requires `right_base` and a motion-enabled
+right-arm host for motion. The left arm remains stationary. Verify the actual
+channels and camera mapping on site before allowing any motion.
+
+The [simulation-derived development skill](../skills/arx-r5-tabletop-tasks/references/l3-01-sim-unscrew-skill-v1.md)
+contains qualitative handling and recovery checks, not a successful RGB-only
+trajectory. The pure-RGB simulation run failed and this adapter has not been
+validated on hardware. The left-arm examples below are for the sweep setup;
+use the linked right-arm procedure for L3-01.
+
 ## Connect in observation mode
 
 1. Follow the [current host workflow](../skills/arx-r5-tabletop-tasks/references/common-execution.md)
