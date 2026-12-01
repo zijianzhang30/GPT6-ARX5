@@ -41,6 +41,14 @@ use the linked right-arm procedure for L3-01.
 
 ## Connect in observation mode
 
+For the remaining benchmark tasks, see the task-specific setup and copyable prompts.
+
+- [L2-06 jelly lift and return](ASPIRE_L2_06_REAL_EVAL_PROMPT.md) uses `--task L2-06` and requires the motion-enabled physical left arm.
+- [L2-02 middle-book extraction](ASPIRE_L2_02_REAL_EVAL_PROMPT.md) and [L3-02 nut removal](ASPIRE_L3_02_REAL_EVAL_PROMPT.md) use the attended terminal phase switch from the existing L2-01 workflow.
+- [L3-03 stacked-book push and turn](ASPIRE_L3_03_REAL_EVAL_PROMPT.md) requires reviewed paired motion and visual verification of overlapping contact. A read-only MCP session can provide scene observations while the paired controller is checked.
+
+The L2-06 setup can use the connection steps below with `--task L2-06`.
+
 1. Follow the [current host workflow](../skills/arx-r5-tabletop-tasks/references/common-execution.md)
    for the physical left working arm. Reuse an existing qualified hold through
    the documented handoff where applicable. The MCP client does not launch or

@@ -21,11 +21,13 @@ TASK_INSTRUCTIONS = {
               'Verify the channel and frame in live feedback. Use the three live RGB views '
               'and verify the final result visually with the brush withdrawn.'),
     'L1-03': 'Use the physical left arm to hang the hat on the lowest rod through its head opening.',
+    'L2-06': ('Use the physical left arm to lift the jelly 5–20 cm from its green box, '
+              'return it to the same box and release it. Keep the physical right arm stationary.'),
     'L3-01': ('With the bottle body fixed to the table, use only the physical right arm to '
               'unscrew the cap and lift the separated cap 3–5 cm from the opening while retaining it. '
               'Keep the physical left arm stationary.'),
 }
-TASK_REQUIRED_ARM = {'L3-01': 'right'}
+TASK_REQUIRED_ARM = {'L2-06': 'left', 'L3-01': 'right'}
 TOOL_DESCRIPTIONS = {
     'r5_task': 'Read the configured task and physical arm roles.',
     'get_capability_graph': 'Read available tools and station capabilities.',

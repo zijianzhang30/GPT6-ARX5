@@ -263,6 +263,26 @@ class StdioTests(unittest.TestCase):
         self.assertIs(hat_capabilities['depth_backprojection'], False)
         self.assertIs(hat_capabilities['motion_tools_exposed'], False)
 
+    def test_jelly_only_advertises_motion_on_matching_left_host(self):
+        path = Path('/unused/aspire.sock')
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}
+        capabilities = {'ok': True, 'protocol': 2, 'motion_enabled': True}
+        left = {**capabilities, 'motion_arm': 'left', 'motion_frame': 'left_base'}
+        right = {**capabilities, 'motion_arm': 'right', 'motion_frame': 'right_base'}
+        with patch('tools.aspire_system2_mcp.host_call', return_value=left):
+            result = rpc(request, path, True, task='L2-06')['result']
+        tools = {tool['name']: tool['inputSchema']['properties'] for tool in result['tools']}
+        self.assertEqual(tools['cap_move_to_pose']['arm'], {'const': 'left'})
+        self.assertEqual(tools['cap_move_to_pose']['target_pose']['properties']['frame'],
+                         {'const': 'left_base'})
+        self.assertEqual(tools['cap_set_gripper']['arm'], {'const': 'left'})
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
+            'name': 'cap_move_to_pose', 'arguments': pose_request('1', 'left_base', 'left').arguments}}
+        with patch('tools.aspire_system2_mcp.host_call', return_value=right) as transport:
+            denied = rpc(request, path, True, task='L2-06')['result']
+        self.assertTrue(denied['isError'])
+        transport.assert_called_once_with(path, 'capabilities', {})
+
     def test_queued_timeout_cancels_undispatched_request(self):
         with TemporaryDirectory(dir='/tmp') as temporary:
             address = Path(temporary) / 'review.sock'
