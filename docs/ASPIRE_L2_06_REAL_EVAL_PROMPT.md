@@ -1,6 +1,6 @@
 # L2-06 — supervised jelly lift and return
 
-The [simulation skill](../skills/arx-r5-tabletop-tasks/references/l2-06-sim-jelly-skill-v1.md) is based on earlier ASPIRE passes. Its pure-RGB and hardware performance are pending.
+The [simulation skill](../skills/arx-r5-tabletop-tasks/references/l2-06-sim-jelly-skill-v1.md) includes evidence from a pure-RGB System 2 development pass. The native scorer recorded 75.7 mm of held lift and successful return to the original box. The run used 26 action decisions and took 22 min 29 s from the first usable view to native success. The exact model effort was not independently verified. This protocol remains pending on hardware.
 
 ## Operator setup
 
