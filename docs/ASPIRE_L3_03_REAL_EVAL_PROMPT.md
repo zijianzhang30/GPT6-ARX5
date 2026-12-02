@@ -4,7 +4,7 @@
 
 ## Operator setup
 
-Reproduce the two rectangles, stack and table support. Start with both books fully inside the source, visibly stacked and free of either gripper. Record sufficient overview coverage to follow both book edges, accumulated angle and destination containment. Confirm physical-side routing from live feedback and keep both wrists visible. The [simulation skill](../skills/arx-r5-tabletop-tasks/references/l3-03-sim-stacked-books-skill-v1.md) documents a completed turn followed by unsuccessful placement.
+Reproduce the two rectangles, stack and table support. Start with both books fully inside the source, visibly stacked and free of either gripper. Record sufficient overview coverage to follow both book edges, accumulated angle and destination containment. Confirm physical-side routing from live feedback and keep both wrists visible. The simulation evidence includes an earlier full turn without final containment, 0/10 successes in pure-RGB CaP, and a subsequent System 2 protective stop during staging. Start with reviewed free-space staging and verify both gripper paths before any paired contact. [Simulation skill](../skills/arx-r5-tabletop-tasks/references/l3-03-sim-stacked-books-skill-v1.md)
 
 For the transfer trial, prepend “Before moving, read `l3-03-sim-stacked-books-skill-v1.md` and use it as qualitative guidance.” A zero-shot trial uses just the shared prompt. Keep both conditions on the same setup, model, paired controller, budget and scoring. Keep earlier real-robot guides and logs out of both policy sessions.
 
