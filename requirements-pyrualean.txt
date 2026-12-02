@@ -1,0 +1,6 @@
+pyrualean @ git+https://github.com/DAGroup-PKU/PyRUA-Lean.git@3cb319e34c3618e51f9c9e0e3d2e59dfc289c1e7
+numpy
+pillow
+httpx
+mcp>=1.8,<2
+uvicorn

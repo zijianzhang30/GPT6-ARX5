@@ -34,6 +34,7 @@ auth.json
 
 # Local environments and test/browser state
 /.venv-policy/
+/.venv-pyrualean/
 /.browser-test/
 /.qa/
 .pytest_cache/
