@@ -2,6 +2,7 @@
 
 ## Simulation evidence
 
+- In the archived `system2_rate20_seed0_repeat1` simulation run, System 2 passed the native evaluator. Both books turned 364.4°, finished fully inside the destination, and remained supported. The run used rendered depth and pixel-to-world queries.
 - An earlier ASPIRE run recorded 362.8° of common rotation and simultaneous pushing while maintaining both support conditions. It finished with 0/2 books fully inside the target rectangle.
 - On 2026-12-02, ten fixed pure-RGB CaP variants produced **0/10 native successes**. Seven stopped when visual alignment motion was rejected and three stopped when an alignment motion timed out. In all ten, the books remained supported and the evaluator recorded no overlapping push, meaningful common rotation, or books inside the destination.
 - In the fresh after-CaP System 2 run, two paired staging moves settled. The next plan was rejected before motion. The fourth paired request moved for one step before the controller reported `collision_blocked`. A fresh observation confirmed both arms held position and both books stayed stacked in the source. The controller stopped with the native assessment still in progress. This run ended in a protective stop before any push, with 0/2 books in the destination.
