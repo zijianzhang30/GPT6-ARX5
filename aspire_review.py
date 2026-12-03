@@ -17,7 +17,10 @@ CAMERAS = {'overview': 'top', 'left_wrist': 'right', 'right_wrist': 'left'}
 ARM_FRAMES = {side: f'{side}_base' for side in ARM_CHANNELS}
 MOTION_TOOLS = ('cap_move_to_pose', 'cap_set_gripper')
 MOTION_WIRE_PREFIX = 'v2.'
+L2_01_HANDOFF_TOOL = 'l2_01_handoff_to_left'
 L2_01_RETURN_TOOL = 'l2_01_return_to_right'
+L2_01_SWITCH_FROM = {L2_01_HANDOFF_TOOL: 'right', L2_01_RETURN_TOOL: 'left'}
+L2_01_SWITCH_OBSERVATION_MAX_AGE_S = 30.
 HOST_TIMEOUT_S = 175
 MAX_REQUEST_BYTES = 16384
 
@@ -191,38 +194,50 @@ class AspireReview:
         self.l2_01_handoff = l2_01_handoff
         self._l2_01_handoff_completed = False
         self.current = None
+        self._observed_at = None
 
     def confirm_l2_01_handoff(self, working, states):
-        """Accept the local operator's confirmation without issuing a target."""
+        """Select the physical left arm after confirming the lift and right grasp."""
         if not self.l2_01_handoff or not self.allow_motion:
             raise ValueError('L2-01 handoff is not enabled on this host')
         if working.side != WORKBENCH_PROFILE_ARM['right']:
             raise ValueError('L2-01 handoff requires the physical right arm to be active')
         if self._l2_01_handoff_completed:
-            raise ValueError('The attended L2-01 handoff has already been completed')
+            raise ValueError('The L2-01 handoff has already been completed')
         self.current = None
         working.select(WORKBENCH_PROFILE_ARM['left'], states)
         self._l2_01_handoff_completed = True
 
-    def return_l2_01_to_right(self, arguments, working, states):
-        """Select the right arm after cap separation using the latest observation."""
-        if (not self.allow_motion or not self.l2_01_handoff or not self._l2_01_handoff_completed
-                or working.side != WORKBENCH_PROFILE_ARM['left']):
-            raise ValueError('L2-01 return requires the attended handoff and the physical left arm active')
+    def switch_l2_01_arm(self, tool, arguments, working, states):
+        """Select the next working arm after visual review, without issuing a target."""
+        if tool not in L2_01_SWITCH_FROM or not self.allow_motion or not self.l2_01_handoff:
+            raise ValueError('L2-01 arm switching is not enabled on this host')
+        active_arm = L2_01_SWITCH_FROM[tool]
+        if working.side != WORKBENCH_PROFILE_ARM[active_arm]:
+            raise ValueError(f'{tool} requires the physical {active_arm} arm to be active')
+        if tool == L2_01_RETURN_TOOL and not self._l2_01_handoff_completed:
+            raise ValueError('L2-01 return requires a completed handoff to the physical left arm')
         note = arguments.get('note')
         if set(arguments) != {'observation_id', 'note'} or not isinstance(note, str) or not note.strip():
-            raise ValueError('Provide observation_id and a note describing visible separation and both grasps')
-        if not self.current or arguments['observation_id'] != self.current:
+            raise ValueError('Provide observation_id and a note describing the visual evidence')
+        if (not self.current or arguments['observation_id'] != self.current
+                or time.monotonic() - self._observed_at > L2_01_SWITCH_OBSERVATION_MAX_AGE_S):
             raise ValueError('Read a fresh observation and use its observation_id')
-        self.current = None
-        working.select(WORKBENCH_PROFILE_ARM['right'], states)
-        return {'ok': True, 'status': 'arm_selected', 'motion_arm': 'right',
-                'motion_frame': ARM_FRAMES['right'], 'channel': ARM_CHANNELS['right']}
+        if tool == L2_01_HANDOFF_TOOL:
+            self.confirm_l2_01_handoff(working, states)
+        else:
+            self.current = None
+            working.select(WORKBENCH_PROFILE_ARM['right'], states)
+        arm = PROFILE_WORKBENCH_ARM[working.side]
+        return {'ok': True, 'status': 'arm_selected', 'motion_arm': arm,
+                'motion_frame': ARM_FRAMES[arm], 'channel': ARM_CHANNELS[arm]}
 
     def observe(self, capture):
         self.current = None
+        observed_at = time.monotonic()
         state = public_observation(capture())
         self.current = state['observation_id']
+        self._observed_at = observed_at
         return state
 
     def dispatch(self, request, capture, execute, working_side):
@@ -238,7 +253,7 @@ class AspireReview:
                             'motion_enabled': self.allow_motion}
             if self.l2_01_handoff:
                 capabilities['l2_01_handoff'] = True
-                capabilities[L2_01_RETURN_TOOL] = self.allow_motion
+                capabilities.update(dict.fromkeys(L2_01_SWITCH_FROM, self.allow_motion))
             return capabilities
         if not self.allow_motion:
             raise ValueError('Motion requires explicit host motion enablement')

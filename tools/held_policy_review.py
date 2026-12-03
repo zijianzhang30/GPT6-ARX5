@@ -16,7 +16,7 @@ from jsonschema import ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from control import ROOT
-from aspire_review import (CAMERAS, L2_01_RETURN_TOOL, MOTION_WIRE_PREFIX, AspireRequest,
+from aspire_review import (CAMERAS, L2_01_HANDOFF_TOOL, L2_01_SWITCH_FROM, MOTION_WIRE_PREFIX, AspireRequest,
                            AspireReview, failure, review_socket, validate_socket_path)
 from held_policy_handoff import ObservingPolicyHandoff, CompletedReviewHandoff, SingleReviewHandoff
 from camera_hold_recovery import CameraHoldHandoff
@@ -154,7 +154,7 @@ def main():
     parser.add_argument('--aspire-allow-motion', action='store_true',
                         help='Allow bounded single-arm System 2 requests over the local socket')
     parser.add_argument('--l2-01-handoff', action='store_true',
-                        help='Start L2-01 on the physical right, with an attended handoff left and MCP return right')
+                        help='Start L2-01 on the physical right and enable both reviewed MCP arm switches')
     parser.add_argument('--paired-client', required=True)
     parser.add_argument('--url', default='http://127.0.0.1:8768')
     parser.add_argument('--adopt-arm', choices=('left', 'right'))
@@ -443,9 +443,9 @@ def main():
                 name = 'diagnose-empty-left-j3' if args.one_empty_left_joint_diagnostic else 'probe-empty-up-3mm'
                 print('DIAGNOSTIC HOLD: observe, renew, '+name+'. One attempt; no task recovery; all further motion locked.', flush=True)
             elif args.l2_01_handoff:
-                print('HOLDING: after confirming the whole capped marker is clear of the support, '
-                      'both arms are stationary, and the right grasp is stable, the on-site operator '
-                      'may enter confirm-l2-01-handoff here.', flush=True)
+                print(f'HOLDING: use {L2_01_HANDOFF_TOOL} over ASPIRE after reviewing fresh views '
+                      'of the lifted capped marker and stable right grasp. The on-site operator '
+                      'can also enter confirm-l2-01-handoff here.', flush=True)
             elif aspire:
                 print('HOLDING: ASPIRE socket for reviewed actions; terminal accepts observe.', flush=True)
             else:
@@ -477,11 +477,12 @@ def main():
                     try:
                         if stationary_gated:
                             camera_gates[args.adopt_arm or working.side].require_fresh()
-                        if line.tool == MOTION_WIRE_PREFIX + L2_01_RETURN_TOOL:
+                        tool = line.tool.removeprefix(MOTION_WIRE_PREFIX)
+                        if line.tool.startswith(MOTION_WIRE_PREFIX) and tool in L2_01_SWITCH_FROM:
                             with checked_arm_selection() as states:
-                                answer = aspire.return_l2_01_to_right(line.arguments, working, states)
-                            log('working_arm_selected', {'arm': working.side, 'physical_arm': 'right',
-                                                         'source': L2_01_RETURN_TOOL})
+                                answer = aspire.switch_l2_01_arm(tool, line.arguments, working, states)
+                            log('working_arm_selected', {'arm': working.side, 'physical_arm': answer['motion_arm'],
+                                                         'source': tool})
                         else:
                             answer = aspire.dispatch(line, checked_capture, execute_review_tool, working.side)
                         outcome = 'completed'

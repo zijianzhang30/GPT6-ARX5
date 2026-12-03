@@ -10,7 +10,8 @@ import sys
 from urllib.request import ProxyHandler, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from aspire_review import (ARM_FRAMES, CAMERAS, HOST_TIMEOUT_S, L2_01_RETURN_TOOL, MAX_REQUEST_BYTES,
+from aspire_review import (ARM_FRAMES, CAMERAS, HOST_TIMEOUT_S, L2_01_HANDOFF_TOOL, L2_01_RETURN_TOOL,
+                           L2_01_SWITCH_FROM, MAX_REQUEST_BYTES,
                            MOTION_TOOLS, MOTION_WIRE_PREFIX, AspireRequest, failure, native_command, review_socket)
 from workbench_arms import ARM_CHANNELS, PROFILE_WORKBENCH_ARM
 
@@ -23,12 +24,11 @@ TASK_INSTRUCTIONS = {
     'L1-03': 'Use the physical left arm to hang the hat on the lowest rod through its head opening.',
     'L2-01': ('Start with both grippers empty and the fully capped marker on its support. Verify both '
               'physical arm mappings and three fresh RGB views. Use the physical right arm to grip '
-              'the barrel and lift the whole capped marker clear of the support. Pause for the '
-              'on-site operator to confirm both arms are stationary and the right grasp is stable '
-              'and to switch the active arm from the host terminal. Take three fresh RGB views '
-              'after the switch. Keep the right arm holding the barrel while the physical left '
-              'arm grips the cap and pulls it off along the visible marker axis. Confirm the exposed '
-              'tip, visible separation and both parts held in their assigned grippers.'),
+              'the barrel and lift the whole capped marker clear of the support. Verify the cap '
+              'is seated and the right grip is stable before switching to the physical left arm. '
+              'Take three fresh RGB views after the switch. Keep the right arm holding the barrel '
+              'while the physical left arm grips the cap and pulls it off along the visible marker axis. '
+              'Confirm the exposed tip, visible separation and both parts held in their assigned grippers.'),
     'L2-06': ('Use the physical left arm to lift the jelly 5–20 cm from its green box, '
               'return it to the same box and release it. Keep the physical right arm stationary.'),
     'L3-01': ('With the bottle body fixed to the table, use only the physical right arm to '
@@ -42,6 +42,9 @@ TOOL_DESCRIPTIONS = {
     'observe': 'Read fresh RGB views, measured TCP poses and gripper telemetry.',
     'cap_move_to_pose': 'Request one reviewed TCP pose for the active arm, in its base frame, metres and WXYZ.',
     'cap_set_gripper': 'Request one bounded normalized opening for the active arm. Use its next-opening bounds.',
+    L2_01_HANDOFF_TOOL: ('After visually confirming the whole capped marker is clear of its support '
+                         'and held securely by the right arm, select the physical left arm. '
+                         'Then observe again before moving.'),
     L2_01_RETURN_TOOL: ('After visually confirming cap separation and both secure grasps, select the '
                         'physical right arm while the left is active. Then observe again before moving.'),
 }
@@ -56,7 +59,7 @@ def vector_schema(length):
     return {'type': 'array', 'items': {'type': 'number'}, 'minItems': length, 'maxItems': length}
 
 
-def list_tools(allow_motion, active_arm=None, *, return_to_right=False):
+def list_tools(allow_motion, active_arm=None, *, switch_tools=()):
     text = {'type': 'string', 'minLength': 1}
     arm_schema = {'const': active_arm} if active_arm else {'enum': list(ARM_CHANNELS)}
     frame_schema = {'const': ARM_FRAMES[active_arm]} if active_arm else {'enum': list(ARM_FRAMES.values())}
@@ -73,9 +76,10 @@ def list_tools(allow_motion, active_arm=None, *, return_to_right=False):
         'cap_set_gripper': schema({**shared, 'position': {'type': 'number', 'minimum': 0, 'maximum': 1}},
                                   ('arm', 'note', 'observation_id', 'position')),
     }
-    if allow_motion and return_to_right:
-        inputs[L2_01_RETURN_TOOL] = schema({'observation_id': text, 'note': text},
-                                          ('observation_id', 'note'))
+    if allow_motion:
+        for tool in switch_tools:
+            inputs[tool] = schema({'observation_id': text, 'note': text},
+                                  ('observation_id', 'note'))
     return [{'name': name, 'description': TOOL_DESCRIPTIONS[name], 'inputSchema': contract}
             for name, contract in inputs.items() if allow_motion or name not in MOTION_TOOLS]
 
@@ -127,12 +131,15 @@ def motion_capability(path, allow_motion, task):
     arm = host.get('motion_arm')
     if (host.get('ok') is not True or host.get('protocol') != 2 or not isinstance(arm, str)
             or arm not in ARM_CHANNELS or host.get('motion_frame') != ARM_FRAMES[arm]):
-        return None, False, False
+        return None, False, ()
     required_arm = TASK_REQUIRED_ARM.get(task)
     motion = (allow_motion and host.get('motion_enabled') is True
               and (required_arm is None or arm == required_arm)
               and (task != 'L2-01' or host.get('l2_01_handoff') is True))
-    return arm, motion, motion and task == 'L2-01' and host.get(L2_01_RETURN_TOOL) is True
+    switch_tools = ()
+    if motion and task == 'L2-01':
+        switch_tools = tuple(tool for tool in L2_01_SWITCH_FROM if host.get(tool) is True)
+    return arm, motion, switch_tools
 
 
 def call_tool(path, name, arguments, allow_motion, *, task=DEFAULT_TASK):
@@ -140,14 +147,19 @@ def call_tool(path, name, arguments, allow_motion, *, task=DEFAULT_TASK):
     if name in ('r5_task', 'get_capability_graph'):
         if arguments:
             raise ValueError(f'{name} takes no arguments')
-        arm, motion, return_to_right = motion_capability(path, allow_motion, task)
+        arm, motion, switch_tools = motion_capability(path, allow_motion, task)
         task_guard = ({
             'required_motion_arm': required_arm, 'required_motion_frame': ARM_FRAMES[required_arm],
             'host_selected_arm': arm, 'host_selected_frame': ARM_FRAMES.get(arm),
         } if required_arm else {})
         if name == 'r5_task':
             instruction = TASK_INSTRUCTIONS[task]
-            if return_to_right:
+            if L2_01_HANDOFF_TOOL in switch_tools:
+                instruction += (f' Use {L2_01_HANDOFF_TOOL} with the latest observation and a note '
+                                'describing the marker clearance, seated cap and stable right grip.')
+            elif task == 'L2-01' and motion:
+                instruction += ' This host uses the on-site terminal for the right-to-left switch.'
+            if L2_01_RETURN_TOOL in switch_tools:
                 instruction += (f' If the right arm needs to move after verified cap separation, '
                                 f'call {L2_01_RETURN_TOOL} with the latest observation and a note explaining '
                                 'the visible separation and both grasps. Observe again before moving.')
@@ -161,7 +173,7 @@ def call_tool(path, name, arguments, allow_motion, *, task=DEFAULT_TASK):
                             'arm_channels': ARM_CHANNELS, 'arm_frames': ARM_FRAMES,
                             'depth_backprojection': False, 'collision_checked': False,
                             'tools': list_tools(motion, arm if motion else None,
-                                                return_to_right=return_to_right), 'programs': [],
+                                                switch_tools=switch_tools), 'programs': [],
                             'configured_providers': {'ik': ['arx_r5'], 'segmentation': [], 'pose_planning': ['arx_r5']}}, ())
     if name == 'observe':
         cameras = arguments.get('cameras', list(CAMERAS))
@@ -173,12 +185,13 @@ def call_tool(path, name, arguments, allow_motion, *, task=DEFAULT_TASK):
         if data.get('ok') and not valid_observation(data.get('observation')):
             data = failure('rejected', 'Observation does not identify each arm channel and base frame')
         return tool_result(data, cameras)
-    if name == L2_01_RETURN_TOOL and task == 'L2-01' and allow_motion:
-        active_arm, _, return_to_right = motion_capability(path, allow_motion, task)
-        if not return_to_right:
-            raise ValueError('L2-01 return requires an updated motion-enabled L2-01 host')
-        if active_arm != 'left':
-            raise ValueError('L2-01 return requires the physical left arm to be active')
+    if isinstance(name, str) and name in L2_01_SWITCH_FROM and task == 'L2-01' and allow_motion:
+        active_arm, _, switch_tools = motion_capability(path, allow_motion, task)
+        if name not in switch_tools:
+            raise ValueError(f'{name} requires an updated motion-enabled L2-01 host')
+        required_switch_arm = L2_01_SWITCH_FROM[name]
+        if active_arm != required_switch_arm:
+            raise ValueError(f'{name} requires the physical {required_switch_arm} arm to be active')
         return tool_result(host_call(path, MOTION_WIRE_PREFIX + name, arguments), ())
     if name not in MOTION_TOOLS or not allow_motion:
         raise ValueError('Tool is not available in this session')
@@ -333,8 +346,8 @@ def rpc(message, path, allow_motion, *, task=DEFAULT_TASK):
             _, motion, _ = motion_capability(path, allow_motion, task)
             result = {'tools': list_tools(motion, required_arm)}
         elif task == 'L2-01' and allow_motion:
-            _, _, return_to_right = motion_capability(path, allow_motion, task)
-            result = {'tools': list_tools(allow_motion, return_to_right=return_to_right)}
+            _, _, switch_tools = motion_capability(path, allow_motion, task)
+            result = {'tools': list_tools(allow_motion, switch_tools=switch_tools)}
         else:
             result = {'tools': list_tools(allow_motion)}
     elif method == 'tools/call':
