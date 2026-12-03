@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from aspire_review import L2_01_RETURN_TOOL, MOTION_WIRE_PREFIX, AspireRequest
+from aspire_review import AspireRequest
 from review_telemetry import ReviewTimer, review_packet
 from r5_policy_backend import R5ExecutionFault, R5PoweredHoldFault
 from r5_policy_supervisor import CameraBatch
@@ -198,24 +198,23 @@ class ReviewHostSmokeTests(unittest.TestCase):
         self.assertEqual(events[-1]['event'], 'review_cleanup_finished')
         robot.execute.assert_called_once()
 
-    def test_l2_01_mcp_return_changes_selection_in_the_owning_host(self):
-        selection = AspireRequest(MOTION_WIRE_PREFIX + L2_01_RETURN_TOOL, {
-            'observation_id': '102', 'note': 'The exposed tip and separated cap are both visible'})
+    def test_l2_01_terminal_handoff_changes_selection_in_the_owning_host(self):
+        return_tool = 'l2_01_return_to_right'
+        returned = AspireRequest('v2.' + return_tool, {'observation_id': '102', 'note': 'Test MCP return'})
         stale = AspireRequest('v2.cap_set_gripper', {
-            'arm': 'right', 'observation_id': '102', 'note': 'Right pads still overlap', 'position': .7})
-        motion = AspireRequest(stale.tool, {**stale.arguments, 'observation_id': '103'})
-        with patch('time.time_ns', side_effect=[100, 101, 102, 103, 104]):
+            'arm': 'left', 'observation_id': '101', 'note': 'Attempt with pre-handoff view', 'position': .7})
+        capabilities = AspireRequest('capabilities', {})
+        with patch('time.time_ns', side_effect=[100, 101, 102]):
             events, _, _, robot = self.run_host(
-                ['confirm-l2-01-handoff', AspireRequest('observe', {}), selection, stale,
-                 AspireRequest('observe', {}), motion],
+                [AspireRequest('observe', {}), 'confirm-l2-01-handoff', stale, returned, capabilities],
                 working_arm='right', aspire=True, l2_01_handoff=True)
-        returned = next(e for e in events if e.get('source') == L2_01_RETURN_TOOL)
-        self.assertEqual(returned['physical_arm'], 'right')
-        self.assertEqual(selection.reply.result()['channel'], 'can0')
+        selected = next(e for e in events if e.get('source') == 'attended_l2_01_handoff')
+        self.assertEqual(selected['physical_arm'], 'left')
         self.assertIn('fresh observation', stale.reply.result()['message'])
-        self.assertEqual(motion.reply.result()['receipt']['channel'], 'can0')
-        robot.execute.assert_called_once_with('set_gripper', {
-            'positions': {'left': .7, 'right': None}, 'note': motion.arguments['note']})
+        self.assertEqual(returned.reply.result()['status'], 'rejected')
+        self.assertEqual(capabilities.reply.result()['motion_arm'], 'left')
+        self.assertNotIn(return_tool, capabilities.reply.result())
+        robot.execute.assert_not_called()
 
     def test_arrival_fault_enters_quarantine_without_dispatching_queued_action(self):
         command = json.dumps({'tool': 'move_to', 'arguments': {

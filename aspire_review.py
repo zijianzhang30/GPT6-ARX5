@@ -17,7 +17,6 @@ CAMERAS = {'overview': 'top', 'left_wrist': 'right', 'right_wrist': 'left'}
 ARM_FRAMES = {side: f'{side}_base' for side in ARM_CHANNELS}
 MOTION_TOOLS = ('cap_move_to_pose', 'cap_set_gripper')
 MOTION_WIRE_PREFIX = 'v2.'
-L2_01_RETURN_TOOL = 'l2_01_return_to_right'
 HOST_TIMEOUT_S = 175
 MAX_REQUEST_BYTES = 16384
 
@@ -204,21 +203,6 @@ class AspireReview:
         working.select(WORKBENCH_PROFILE_ARM['left'], states)
         self._l2_01_handoff_completed = True
 
-    def return_l2_01_to_right(self, arguments, working, states):
-        """Select the right arm after cap separation using the latest observation."""
-        if (not self.allow_motion or not self.l2_01_handoff or not self._l2_01_handoff_completed
-                or working.side != WORKBENCH_PROFILE_ARM['left']):
-            raise ValueError('L2-01 return requires the attended handoff and the physical left arm active')
-        note = arguments.get('note')
-        if set(arguments) != {'observation_id', 'note'} or not isinstance(note, str) or not note.strip():
-            raise ValueError('Provide observation_id and a note describing visible separation and both grasps')
-        if not self.current or arguments['observation_id'] != self.current:
-            raise ValueError('Read a fresh observation and use its observation_id')
-        self.current = None
-        working.select(WORKBENCH_PROFILE_ARM['right'], states)
-        return {'ok': True, 'status': 'arm_selected', 'motion_arm': 'right',
-                'motion_frame': ARM_FRAMES['right'], 'channel': ARM_CHANNELS['right']}
-
     def observe(self, capture):
         self.current = None
         state = public_observation(capture())
@@ -238,7 +222,6 @@ class AspireReview:
                             'motion_enabled': self.allow_motion}
             if self.l2_01_handoff:
                 capabilities['l2_01_handoff'] = True
-                capabilities[L2_01_RETURN_TOOL] = self.allow_motion
             return capabilities
         if not self.allow_motion:
             raise ValueError('Motion requires explicit host motion enablement')

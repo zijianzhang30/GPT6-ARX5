@@ -16,8 +16,7 @@ from jsonschema import ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from control import ROOT
-from aspire_review import (CAMERAS, L2_01_RETURN_TOOL, MOTION_WIRE_PREFIX, AspireRequest,
-                           AspireReview, failure, review_socket, validate_socket_path)
+from aspire_review import CAMERAS, AspireRequest, AspireReview, failure, review_socket, validate_socket_path
 from held_policy_handoff import ObservingPolicyHandoff, CompletedReviewHandoff, SingleReviewHandoff
 from camera_hold_recovery import CameraHoldHandoff
 from initial_review_handoff import InitialReviewInputHandoff
@@ -154,7 +153,7 @@ def main():
     parser.add_argument('--aspire-allow-motion', action='store_true',
                         help='Allow bounded single-arm System 2 requests over the local socket')
     parser.add_argument('--l2-01-handoff', action='store_true',
-                        help='Start L2-01 on the physical right, with an attended handoff left and MCP return right')
+                        help='Start L2-01 on the physical right and allow an attended handoff to the left')
     parser.add_argument('--paired-client', required=True)
     parser.add_argument('--url', default='http://127.0.0.1:8768')
     parser.add_argument('--adopt-arm', choices=('left', 'right'))
@@ -477,13 +476,7 @@ def main():
                     try:
                         if stationary_gated:
                             camera_gates[args.adopt_arm or working.side].require_fresh()
-                        if line.tool == MOTION_WIRE_PREFIX + L2_01_RETURN_TOOL:
-                            with checked_arm_selection() as states:
-                                answer = aspire.return_l2_01_to_right(line.arguments, working, states)
-                            log('working_arm_selected', {'arm': working.side, 'physical_arm': 'right',
-                                                         'source': L2_01_RETURN_TOOL})
-                        else:
-                            answer = aspire.dispatch(line, checked_capture, execute_review_tool, working.side)
+                        answer = aspire.dispatch(line, checked_capture, execute_review_tool, working.side)
                         outcome = 'completed'
                     except (ValueError, ValidationError, TrajectoryIKError) as exc:
                         outcome = 'rejected'
