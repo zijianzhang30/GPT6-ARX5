@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Observe and issue bounded GPT-Policy tools after taking over an idle inference."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
 import logging
 from pathlib import Path
@@ -16,7 +16,8 @@ from jsonschema import ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from control import ROOT
-from aspire_review import CAMERAS, AspireRequest, AspireReview, failure, review_socket, validate_socket_path
+from aspire_review import (CAMERAS, L2_01_RETURN_TOOL, MOTION_WIRE_PREFIX, AspireRequest,
+                           AspireReview, failure, review_socket, validate_socket_path)
 from held_policy_handoff import ObservingPolicyHandoff, CompletedReviewHandoff, SingleReviewHandoff
 from camera_hold_recovery import CameraHoldHandoff
 from initial_review_handoff import InitialReviewInputHandoff
@@ -152,6 +153,8 @@ def main():
     parser.add_argument('--aspire-socket', type=Path, help='Optional strictly local System 2 endpoint')
     parser.add_argument('--aspire-allow-motion', action='store_true',
                         help='Allow bounded single-arm System 2 requests over the local socket')
+    parser.add_argument('--l2-01-handoff', action='store_true',
+                        help='Start L2-01 on the physical right, with an attended handoff left and MCP return right')
     parser.add_argument('--paired-client', required=True)
     parser.add_argument('--url', default='http://127.0.0.1:8768')
     parser.add_argument('--adopt-arm', choices=('left', 'right'))
@@ -170,6 +173,10 @@ def main():
         parser.error('--aspire-allow-motion requires --aspire-socket')
     if args.aspire_socket and (not args.working_arm or probe_mode):
         parser.error('--aspire-socket requires ordinary single --working-arm mode')
+    if args.l2_01_handoff and not (args.prepare_idle and args.aspire_socket
+                                  and args.aspire_allow_motion and args.working_arm == 'right'):
+        parser.error('--l2-01-handoff requires --prepare-idle, --aspire-socket, '
+                     '--aspire-allow-motion and physical --working-arm right')
     if args.aspire_socket:
         args.working_arm = WORKBENCH_PROFILE_ARM[args.working_arm]
         try:
@@ -286,7 +293,8 @@ def main():
     def read_commands():
         for line in sys.stdin:
             commands.put(line.strip())
-    aspire = AspireReview(args.aspire_allow_motion) if args.aspire_socket else None
+    aspire = (AspireReview(args.aspire_allow_motion, l2_01_handoff=args.l2_01_handoff)
+              if args.aspire_socket else None)
     checkout = checkout_metadata() if aspire else None
     with ExitStack() as resources, ExitStack() as connections, (args.output/'events.jsonl').open('x') as stream:
         timer = ReviewTimer()
@@ -361,6 +369,13 @@ def main():
                 camera_gates[args.adopt_arm or working.side].require_fresh()
             return capture()
 
+        @contextmanager
+        def checked_arm_selection():
+            cameras.check()
+            with robot.operation_lock:
+                robot.check()
+                yield {s: robots[s].backend._read(holding=True) for s in ARMS}
+
         def execute_review_tool(command):
             if gate:
                 gate.check_action(command['tool'], command['arguments'],
@@ -427,6 +442,10 @@ def main():
             if probe_mode:
                 name = 'diagnose-empty-left-j3' if args.one_empty_left_joint_diagnostic else 'probe-empty-up-3mm'
                 print('DIAGNOSTIC HOLD: observe, renew, '+name+'. One attempt; no task recovery; all further motion locked.', flush=True)
+            elif args.l2_01_handoff:
+                print('HOLDING: after confirming the whole capped marker is clear of the support, '
+                      'both arms are stationary, and the right grasp is stable, the on-site operator '
+                      'may enter confirm-l2-01-handoff here.', flush=True)
             elif aspire:
                 print('HOLDING: ASPIRE socket for reviewed actions; terminal accepts observe.', flush=True)
             else:
@@ -458,7 +477,13 @@ def main():
                     try:
                         if stationary_gated:
                             camera_gates[args.adopt_arm or working.side].require_fresh()
-                        answer = aspire.dispatch(line, checked_capture, execute_review_tool, working.side)
+                        if line.tool == MOTION_WIRE_PREFIX + L2_01_RETURN_TOOL:
+                            with checked_arm_selection() as states:
+                                answer = aspire.return_l2_01_to_right(line.arguments, working, states)
+                            log('working_arm_selected', {'arm': working.side, 'physical_arm': 'right',
+                                                         'source': L2_01_RETURN_TOOL})
+                        else:
+                            answer = aspire.dispatch(line, checked_capture, execute_review_tool, working.side)
                         outcome = 'completed'
                     except (ValueError, ValidationError, TrajectoryIKError) as exc:
                         outcome = 'rejected'
@@ -486,7 +511,8 @@ def main():
                 log('review_command_started', timer.begin(label))
                 outcome = 'failed'
                 try:
-                    if aspire and line != 'observe':
+                    l2_01_confirmation = args.l2_01_handoff and line == 'confirm-l2-01-handoff'
+                    if aspire and line != 'observe' and not l2_01_confirmation:
                         raise ValueError('ASPIRE terminal accepts only observe; use the ASPIRE socket for reviewed actions')
                     if probe_mode:
                         require_empty_probe_command(line, args.one_empty_left_joint_diagnostic)
@@ -529,15 +555,21 @@ def main():
                             print(json.dumps({result_key: result}), flush=True)
                     elif line == 'renew':
                         log('budget_renewed', working.renew(robot) if working else renew_sequential_segment(robot, gate))
-                    elif line in ('select-left', 'select-right'):
+                    elif l2_01_confirmation or line in ('select-left', 'select-right'):
                         if working is None:
                             raise ValueError('Working-arm mode required')
-                        cameras.check()
-                        with robot.operation_lock:
-                            robot.check()
-                            states = {s: robots[s].backend._read(holding=True) for s in ARMS}
-                            working.select(line.rsplit('-', 1)[1], states)
-                        log('working_arm_selected', {'arm': working.side, 'source': 'attended_review'})
+                        with checked_arm_selection() as states:
+                            if l2_01_confirmation:
+                                aspire.confirm_l2_01_handoff(working, states)
+                            else:
+                                working.select(line.rsplit('-', 1)[1], states)
+                        selection = {'arm': working.side, 'source': 'attended_review'}
+                        if l2_01_confirmation:
+                            selection.update(physical_arm='left', source='attended_l2_01_handoff',
+                                             capped_marker_clear_and_right_grasp_stable_confirmed=True)
+                            print('L2-01 handoff: physical left (can1) is active. '
+                                  'Acquire a fresh MCP observation before moving.', flush=True)
+                        log('working_arm_selected', selection)
                     elif line == 'return-working-step':
                         if args.from_single_review_pid:
                             raise ValueError('Use reviewed Cartesian return targets with tracking reserve')

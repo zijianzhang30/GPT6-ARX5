@@ -11,7 +11,7 @@ import time
 import traceback
 from collections import deque
 
-from r5_policy_backend import R5ExecutionFault, R5PoweredHoldFault
+from r5_policy_backend import R5ExecutionFault, R5PolicyBackend, R5PoweredHoldFault
 from motion_safety import finite
 
 
@@ -172,6 +172,9 @@ class R5PolicySupervisor:
         self._check_robot()
         self.thread = threading.Thread(target=self._run, daemon=True, name='r5-policy-heartbeat')
         self.thread.start()
+        backend = getattr(self.robot, 'backend', self.robot)
+        if isinstance(backend, R5PolicyBackend):
+            backend.motion_supervisor_check = self.check
 
     def _run(self):
         try:

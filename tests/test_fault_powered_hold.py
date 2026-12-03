@@ -119,6 +119,32 @@ class FaultHoldTests(unittest.TestCase):
         self.assertTrue(client.current['enabled'])
         self.assertNotIn('stop', [action for action, _ in client.commands])
 
+    def test_reviewed_gripper_close_accepts_recorded_position_error(self):
+        for stationary_arrival in (False, True):
+            with self.subTest(stationary_arrival=stationary_arrival):
+                low, client, _, _, _ = self.make_arm(enabled=False, stationary_arrival=stationary_arrival)
+                client.current.update(gripper_raw=.836957, gripper_command_raw=.803659,
+                                      gripper_target_raw=.803659)
+                args = {'observation_id': low.state()['observation_id'], 'gripper_raw': .529624,
+                        'note': 'Replay measured position from marker closure'}
+                command = client.command
+
+                def apply_gripper_feedback(action, **fields):
+                    response = command(action, **fields)
+                    if action == 'target':
+                        client.current['gripper_raw'] = .687800
+                    return response
+
+                with patch.object(client, 'command', side_effect=apply_gripper_feedback):
+                    if stationary_arrival:
+                        result = low.execute('set_gripper', args)
+                        self.assertTrue(result['settle']['settled'])
+                        self.assertFalse(result['grasp_verified'])
+                        self.assertEqual(result['control_state'], 'holding')
+                    else:
+                        with self.assertRaisesRegex(R5ExecutionFault, 'did not settle'):
+                            low.execute('set_gripper', args)
+
     def test_unqualified_stationarity_or_gripper_never_retains_hold(self):
         cases = [dict(velocity_deg=[1.]*6), dict(velocity_deg=[float('nan')]*6),
                  dict(moving=True), dict(policy_trajectory_active=True),

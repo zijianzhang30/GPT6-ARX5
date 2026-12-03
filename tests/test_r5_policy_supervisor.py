@@ -182,6 +182,46 @@ class SupervisionTests(unittest.TestCase):
         self.assertLess(actions.index('target'), actions.index('stop'))
         self.assertEqual(actions.count('target'), 1)
 
+    def test_motion_poll_leaves_heartbeat_running_during_a_blocked_state_read(self):
+        entered, release, renewed = (threading.Event() for _ in range(3))
+        original_state, original_command = self.client.state, self.client.command
+        errors, poll_commands = [], []
+
+        def state():
+            if threading.current_thread() is poller:
+                entered.set()
+                if not release.wait(1):
+                    raise TimeoutError('Test did not release the motion state read')
+            return original_state()
+
+        def command(action, **fields):
+            if threading.current_thread() is poller:
+                poll_commands.append(action)
+            result = original_command(action, **fields)
+            if action == 'heartbeat' and entered.is_set():
+                renewed.set()
+            return result
+
+        def poll():
+            try:
+                self.backend._poll_motion()
+            except Exception as exc:
+                errors.append(exc)
+
+        poller = threading.Thread(target=poll)
+        self.client.state = state
+        self.client.command = command
+        poller.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.assertTrue(renewed.wait(.3), 'Motion state read blocked the watchdog heartbeat')
+        finally:
+            release.set()
+            poller.join(1)
+        self.assertFalse(poller.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(poll_commands, [])
+
     def test_budget_renewal_keeps_independent_heartbeat_running(self):
         entered, release = threading.Event(), threading.Event()
         original = self.backend._reanchor_hold_to_measured

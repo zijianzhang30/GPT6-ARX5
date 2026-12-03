@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from aspire_review import AspireRequest
+from aspire_review import L2_01_RETURN_TOOL, MOTION_WIRE_PREFIX, AspireRequest
 from review_telemetry import ReviewTimer, review_packet
 from r5_policy_backend import R5ExecutionFault, R5PoweredHoldFault
 from r5_policy_supervisor import CameraBatch
@@ -82,7 +82,7 @@ class ReviewTelemetryTests(unittest.TestCase):
 class ReviewHostSmokeTests(unittest.TestCase):
     """Run the actual stdin dispatch loop with fake hardware and cameras."""
     def run_host(self, commands, *, motion_fault=False, working_arm=None, feedback=None,
-                 return_handler=None, arrival_hold=False, aspire=False):
+                 return_handler=None, arrival_hold=False, aspire=False, l2_01_handoff=False):
         spec = importlib.util.spec_from_file_location('review_host_under_test',
             Path(__file__).resolve().parents[1]/'tools/held_policy_review.py')
         host = importlib.util.module_from_spec(spec)
@@ -139,8 +139,11 @@ class ReviewHostSmokeTests(unittest.TestCase):
                     side: arm_state(side)['raw_state'] for side in ('left', 'right')}
             if aspire:
                 argv += ['--aspire-socket', str(root/'review.sock'), '--aspire-allow-motion']
+                profile = 'left' if l2_01_handoff else 'right'
                 robot.execute.return_value = {
-                    'arms': {'right': {'control_state': 'holding', 'settle': {'settled': True}}}}
+                    'arms': {profile: {'control_state': 'holding', 'settle': {'settled': True}}}}
+            if l2_01_handoff:
+                argv += ['--l2-01-handoff']
             quarantine = host.quarantine_arrival_fault
             def run_quarantine(*args):
                 return quarantine(*args, sleep=Mock(
@@ -194,6 +197,25 @@ class ReviewHostSmokeTests(unittest.TestCase):
         self.assertEqual(timing['response']['status'], 'rejected')
         self.assertEqual(events[-1]['event'], 'review_cleanup_finished')
         robot.execute.assert_called_once()
+
+    def test_l2_01_mcp_return_changes_selection_in_the_owning_host(self):
+        selection = AspireRequest(MOTION_WIRE_PREFIX + L2_01_RETURN_TOOL, {
+            'observation_id': '102', 'note': 'The exposed tip and separated cap are both visible'})
+        stale = AspireRequest('v2.cap_set_gripper', {
+            'arm': 'right', 'observation_id': '102', 'note': 'Right pads still overlap', 'position': .7})
+        motion = AspireRequest(stale.tool, {**stale.arguments, 'observation_id': '103'})
+        with patch('time.time_ns', side_effect=[100, 101, 102, 103, 104]):
+            events, _, _, robot = self.run_host(
+                ['confirm-l2-01-handoff', AspireRequest('observe', {}), selection, stale,
+                 AspireRequest('observe', {}), motion],
+                working_arm='right', aspire=True, l2_01_handoff=True)
+        returned = next(e for e in events if e.get('source') == L2_01_RETURN_TOOL)
+        self.assertEqual(returned['physical_arm'], 'right')
+        self.assertEqual(selection.reply.result()['channel'], 'can0')
+        self.assertIn('fresh observation', stale.reply.result()['message'])
+        self.assertEqual(motion.reply.result()['receipt']['channel'], 'can0')
+        robot.execute.assert_called_once_with('set_gripper', {
+            'positions': {'left': .7, 'right': None}, 'note': motion.arguments['note']})
 
     def test_arrival_fault_enters_quarantine_without_dispatching_queued_action(self):
         command = json.dumps({'tool': 'move_to', 'arguments': {

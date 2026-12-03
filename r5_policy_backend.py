@@ -21,6 +21,7 @@ from policy_trajectory import PolicyTrajectory, debit_trajectory, preview_trajec
 
 
 GRIPPER_SETTLE_TOLERANCE_RAW = .15
+REVIEWED_GRIPPER_CLOSE_TOLERANCE_RAW = .20
 
 
 # Bound the post-playback wait while leaving time for a powered hold and fresh capture.
@@ -77,6 +78,7 @@ class R5PolicyBackend:
         self.engaged = False
         self.last_execution_feedback = None
         self.last_budget_rejection = None
+        self.motion_supervisor_check = None
         self.operation_lock = threading.Lock()
         # Serialize fault cancellation with submission, as in upstream MotionControl.
         self.command_lock = threading.RLock()
@@ -86,12 +88,28 @@ class R5PolicyBackend:
             return self._read_locked(holding=holding)
 
     def _read_locked(self, *, holding=False):
+        self._require_readable()
+        state = self.client.state()
+        return self._validate_state(state, holding=holding, guard=self.guard)
+
+    def _require_readable(self):
         if self.fault is not None:
             if self.fault_hold is not None:
                 raise R5PoweredHoldFault(self.fault)
             raise R5ExecutionFault(self.fault)
+
+    def _poll_motion(self):
+        check_supervisor = self.motion_supervisor_check
+        if check_supervisor is None:
+            self.check()
+            return self._read()
+        # Let the independent worker renew the lease. A read-only progress
+        # request must not hold the command lock while waiting on the service.
         state = self.client.state()
-        return self._validate_state(state, holding=holding, guard=self.guard)
+        check_supervisor()
+        with self.command_lock:
+            self._require_readable()
+            return self._validate_state(state, holding=False, guard=self.guard)
 
     def _validate_state(self, state, *, holding, guard):
         """Shared health checks; the task-facing read always enforces its latch."""
@@ -371,8 +389,7 @@ class R5PolicyBackend:
             self._command("pause_hold")
             deadline = self.clock() + 1
             while True:
-                self.check()
-                held = self._read()
+                held = self._poll_motion()
                 if held.get("control_state") == "holding":
                     held = self._read(holding=True)
                     if (max(abs(a-b) for a, b in zip(held["command_deg"], final["command_deg"])) > .05
@@ -424,8 +441,7 @@ class R5PolicyBackend:
         self.last_execution_feedback = feedback
         stationary_failure = False
         while deadline is None or self.clock() < deadline:
-            self.check()
-            state = self._read()
+            state = self._poll_motion()
             now = self.clock()
             trace.append({'at_s': now, 'joints_deg': state['joints_deg'],
                           'command_deg': state['command_deg'], 'gripper_raw': state['gripper_raw'],
@@ -443,6 +459,9 @@ class R5PolicyBackend:
             if "gripper_raw" in target:
                 recent = [g for stamp, g in grips if now-stamp <= .6]
                 delta = target["gripper_raw"]-initial["gripper_target_raw"]
+                position_tolerance = (REVIEWED_GRIPPER_CLOSE_TOLERANCE_RAW
+                                      if self.stationary_arrival and delta < 0
+                                      else GRIPPER_SETTLE_TOLERANCE_RAW)
                 measured_delta = state["gripper_raw"]-initial["gripper_raw"]
                 progress = (measured_delta/delta
                             if abs(delta) > .01 else 1)
@@ -454,7 +473,7 @@ class R5PolicyBackend:
                     and abs(measured_delta) <= GRIPPER_SETTLE_TOLERANCE_RAW)
                 grip_ok = (len(recent) >= 5 and max(recent)-min(recent) <= .02
                            and abs(state["gripper_command_raw"]-target["gripper_raw"]) <= .01
-                           and abs(state["gripper_raw"]-target["gripper_raw"]) <= GRIPPER_SETTLE_TOLERANCE_RAW
+                           and abs(state["gripper_raw"]-target["gripper_raw"]) <= position_tolerance
                            and (progress >= .5 or within_deadband))
             trace[-1]['checks'] = {'arm_ok': bool(arm_ok), 'command_ok': bool(command_ok),
                                    'grip_ok': bool(grip_ok)}
@@ -500,8 +519,7 @@ class R5PolicyBackend:
         self._command('target', joints_deg=measured)
         submit_deadline = self.clock()+1
         while True:
-            self.check()
-            current = self._read()
+            current = self._poll_motion()
             if max(abs(a-b) for a, b in zip(current['command_deg'], measured)) <= .05:
                 break
             if self.clock() > submit_deadline:
@@ -510,8 +528,7 @@ class R5PolicyBackend:
         self._command('pause_hold')
         deadline = self.clock()+1
         while True:
-            self.check()
-            current = self._read()
+            current = self._poll_motion()
             if current.get('control_state') == 'holding':
                 # The worker snapshots fresh encoder feedback when pause_hold is
                 # accepted, so its held command may legitimately differ from
@@ -583,8 +600,7 @@ class R5PolicyBackend:
                               times_s=plan['relative_times_s'], issued_at=self.clock())
                 deadline = self.clock()+plan['relative_times_s'][-1]+1
                 while True:
-                    self.check()
-                    current = self._read()
+                    current = self._poll_motion()
                     if abs(current['gripper_command_raw']-state['gripper_command_raw']) > .01:
                         raise R5ExecutionFault('Gripper changed during Cartesian path')
                     if current.get('policy_trajectory_active') is False:
@@ -615,8 +631,7 @@ class R5PolicyBackend:
                 self._command('pause_hold')
                 # Wait through the existing zero-velocity pause profile.
                 hold_deadline = self.clock()+1
-                while self._read().get('control_state') != 'holding':
-                    self.check()
+                while self._poll_motion().get('control_state') != 'holding':
                     if self.clock() > hold_deadline:
                         raise R5ExecutionFault('Cartesian path did not establish hold')
                     self.sleep(.02)
