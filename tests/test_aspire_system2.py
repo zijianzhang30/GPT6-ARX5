@@ -10,8 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from aspire_review import (L2_01_HANDOFF_TOOL, L2_01_RETURN_TOOL, L2_01_SWITCH_FROM, MOTION_WIRE_PREFIX,
-                           AspireRequest, AspireReview, review_socket)
+from aspire_review import L2_01_RETURN_TOOL, MOTION_WIRE_PREFIX, AspireRequest, AspireReview, review_socket
 from r5_sequential_trial import WorkingArmGate
 from tools.aspire_system2_mcp import LegacyReview, host_call, list_tools, main, rpc
 from workbench_arms import WORKBENCH_PROFILE_ARM
@@ -41,16 +40,6 @@ def result(profile='left'):
 
 
 class AspireReviewTests(unittest.TestCase):
-    def test_l2_01_switch_rejects_expired_observation(self):
-        host = AspireReview(True, l2_01_handoff=True)
-        working = WorkingArmGate(WORKBENCH_PROFILE_ARM['right'])
-        with patch('aspire_review.time.monotonic', side_effect=(100., 131.)):
-            host.observe(lambda: packet(1))
-            with self.assertRaisesRegex(ValueError, 'fresh observation'):
-                host.switch_l2_01_arm(L2_01_HANDOFF_TOOL,
-                                      {'observation_id': '1', 'note': 'Clear and secure'}, working, {})
-        self.assertEqual(working.side, WORKBENCH_PROFILE_ARM['right'])
-
     def test_default_observes_and_rejects_motion(self):
         host = AspireReview(False)
         execute = Mock()
@@ -165,7 +154,7 @@ class AspireReviewTests(unittest.TestCase):
 
 
 class StdioTests(unittest.TestCase):
-    def test_l2_01_mcp_switches_require_fresh_views_and_powered_hold(self):
+    def test_l2_01_attended_handoff_and_mcp_return_require_fresh_views(self):
         host = AspireReview(True, l2_01_handoff=True)
         working = WorkingArmGate(WORKBENCH_PROFILE_ARM['right'])
         execute = Mock(side_effect=[result('left'), result('right'), result('left')])
@@ -177,12 +166,11 @@ class StdioTests(unittest.TestCase):
             image = Path(tmp) / 'mock.jpg'
             image.write_bytes(b'\xff\xd8mock')
             images = dict.fromkeys(('top', 'left', 'right'), str(image))
-            packets = (packet(n, images) for n in range(1, 9))
+            packets = (packet(n, images) for n in range(1, 8))
 
             def transport(path, tool, arguments):
-                switch = tool.removeprefix(MOTION_WIRE_PREFIX)
-                if tool.startswith(MOTION_WIRE_PREFIX) and switch in L2_01_SWITCH_FROM:
-                    return host.switch_l2_01_arm(switch, arguments, working, states)
+                if tool == MOTION_WIRE_PREFIX + L2_01_RETURN_TOOL:
+                    return host.return_l2_01_to_right(arguments, working, states)
                 return host.dispatch(AspireRequest(tool, arguments), lambda: next(packets),
                                      execute, working.side)
 
@@ -194,17 +182,16 @@ class StdioTests(unittest.TestCase):
             with patch('tools.aspire_system2_mcp.host_call', side_effect=transport) as wire:
                 task = call('r5_task')['structuredContent']
                 self.assertEqual(task['manipulation_arms'], ['right'])
-                self.assertIn(L2_01_HANDOFF_TOOL, task['instruction'])
                 self.assertIn(L2_01_RETURN_TOOL, task['instruction'])
                 listing = {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'}
                 tools = rpc(listing, Path(tmp) / 'aspire.sock', True, task='L2-01')['result']['tools']
-                self.assertLessEqual(set(L2_01_SWITCH_FROM), {tool['name'] for tool in tools})
-                graph = call('get_capability_graph')['structuredContent']
-                self.assertLessEqual(set(L2_01_SWITCH_FROM), {tool['name'] for tool in graph['tools']})
+                self.assertIn(L2_01_RETURN_TOOL, {tool['name'] for tool in tools})
                 first = call('observe')['structuredContent']
                 self.assertEqual(first['image_cameras'], ['overview', 'left_wrist', 'right_wrist'])
                 return_args = {'observation_id': '1', 'note': 'Tip visible and both parts held separately'}
                 self.assertTrue(call(L2_01_RETURN_TOOL, return_args)['isError'])
+                with self.assertRaisesRegex(ValueError, 'requires the attended handoff'):
+                    host.return_l2_01_to_right(return_args, working, states)
                 self.assertTrue(call('cap_move_to_pose',
                                      pose_request('1', 'left_base', 'left').arguments)['isError'])
                 right = call('cap_move_to_pose', pose_request('1').arguments)['structuredContent']
@@ -213,35 +200,26 @@ class StdioTests(unittest.TestCase):
                 wire.reset_mock()
                 self.assertTrue(call('confirm-l2-01-handoff')['isError'])
                 wire.assert_not_called()
-                handoff_args = {'observation_id': '1', 'note': 'Capped marker clear of support and secure in right grip'}
-                self.assertIn('fresh observation', call(L2_01_HANDOFF_TOOL, handoff_args)
-                              ['structuredContent']['message'])
-                handoff_args['observation_id'] = '2'
-                self.assertTrue(call(L2_01_HANDOFF_TOOL, {**handoff_args, 'note': ' '})['isError'])
-                states['right'] = {**held, 'moving': True}
-                self.assertIn('Both arms must be stationary', call(L2_01_HANDOFF_TOOL, handoff_args)
-                              ['structuredContent']['message'])
+                with self.assertRaisesRegex(ValueError, 'Both arms must be stationary'):
+                    host.confirm_l2_01_handoff(working, {**states, 'right': {**held, 'moving': True}})
                 self.assertEqual(working.side, WORKBENCH_PROFILE_ARM['right'])
 
-                states['right'] = held
-                handoff_args['observation_id'] = call('observe')['structuredContent']['observation']['observation_id']
-                selection = call(L2_01_HANDOFF_TOOL, handoff_args)['structuredContent']
-                self.assertEqual((selection['status'], selection['motion_arm'], selection['channel']),
-                                 ('arm_selected', 'left', 'can1'))
+                host.confirm_l2_01_handoff(working, states)
                 self.assertEqual(call('r5_task')['structuredContent']['manipulation_arms'], ['left'])
-                self.assertTrue(call(L2_01_HANDOFF_TOOL, handoff_args)['isError'])
-                stale = call('cap_move_to_pose', pose_request('3', 'left_base', 'left').arguments)
+                with self.assertRaisesRegex(ValueError, 'physical right arm'):
+                    host.confirm_l2_01_handoff(working, states)
+                stale = call('cap_move_to_pose', pose_request('2', 'left_base', 'left').arguments)
                 self.assertIn('fresh observation', stale['structuredContent']['message'])
                 self.assertEqual(execute.call_count, 1)
                 after = call('observe')['structuredContent']
                 self.assertEqual(after['image_cameras'], ['overview', 'left_wrist', 'right_wrist'])
-                left = call('cap_move_to_pose', pose_request('4', 'left_base', 'left').arguments)
+                left = call('cap_move_to_pose', pose_request('3', 'left_base', 'left').arguments)
                 self.assertEqual(left['structuredContent']['receipt']['channel'], 'can1')
 
-                return_args['observation_id'] = '4'
+                return_args['observation_id'] = '3'
                 self.assertIn('fresh observation', call(L2_01_RETURN_TOOL, return_args)
                               ['structuredContent']['message'])
-                return_args['observation_id'] = '5'
+                return_args['observation_id'] = '4'
                 states['left'] = {**held, 'moving': True}
                 self.assertIn('Both arms must be stationary', call(L2_01_RETURN_TOOL, return_args)
                               ['structuredContent']['message'])
@@ -252,12 +230,11 @@ class StdioTests(unittest.TestCase):
                 self.assertEqual((selection['status'], selection['channel']), ('arm_selected', 'can0'))
                 self.assertEqual(call('r5_task')['structuredContent']['manipulation_arms'], ['right'])
                 self.assertEqual(execute.call_count, 2)
-                stale = call('cap_move_to_pose', pose_request('6').arguments)
+                with self.assertRaisesRegex(ValueError, 'has already been completed'):
+                    host.confirm_l2_01_handoff(working, states)
+                stale = call('cap_move_to_pose', pose_request('5').arguments)
                 self.assertIn('fresh observation', stale['structuredContent']['message'])
                 after_return = call('observe')['structuredContent']['observation']['observation_id']
-                handoff_args['observation_id'] = after_return
-                self.assertIn('has already been completed', call(L2_01_HANDOFF_TOOL, handoff_args)
-                              ['structuredContent']['message'])
                 right = call('cap_move_to_pose', pose_request(after_return).arguments)['structuredContent']
                 self.assertEqual(right['receipt']['channel'], 'can0')
 
@@ -265,26 +242,24 @@ class StdioTests(unittest.TestCase):
         self.assertIsNone(execute.call_args_list[1].args[0]['arguments']['target']['left'])
         self.assertIsNone(execute.call_args_list[2].args[0]['arguments']['target']['right'])
 
-    def test_l2_01_switches_are_unavailable_on_old_hosts_or_other_sessions(self):
+    def test_l2_01_return_is_unavailable_on_old_hosts_or_other_sessions(self):
         old_host = {'ok': True, 'protocol': 2, 'motion_arm': 'left', 'motion_frame': 'left_base',
                     'motion_enabled': True, 'l2_01_handoff': True}
         path = Path('/unused/aspire.sock')
         listing = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}
-        for tool in L2_01_SWITCH_FROM:
-            with self.subTest(tool=tool):
-                request = {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {
-                    'name': tool, 'arguments': {'observation_id': '1', 'note': 'test'}}}
-                with patch('tools.aspire_system2_mcp.host_call', return_value=old_host) as transport:
-                    tools = rpc(listing, path, True, task='L2-01')['result']['tools']
-                    self.assertNotIn(tool, {spec['name'] for spec in tools})
-                    rejected = rpc(request, path, True, task='L2-01')['result']
-                    self.assertIn('updated motion-enabled', rejected['structuredContent']['message'])
-                    self.assertEqual([entry.args[1] for entry in transport.call_args_list],
-                                     ['capabilities', 'capabilities'])
-                with patch('tools.aspire_system2_mcp.host_call') as transport:
-                    self.assertTrue(rpc(request, path, False, task='L2-01')['result']['isError'])
-                    self.assertTrue(rpc(request, path, True, task='L3-01')['result']['isError'])
-                    transport.assert_not_called()
+        request = {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {
+            'name': L2_01_RETURN_TOOL, 'arguments': {'observation_id': '1', 'note': 'test'}}}
+        with patch('tools.aspire_system2_mcp.host_call', return_value=old_host) as transport:
+            tools = rpc(listing, path, True, task='L2-01')['result']['tools']
+            self.assertNotIn(L2_01_RETURN_TOOL, {tool['name'] for tool in tools})
+            rejected = rpc(request, path, True, task='L2-01')['result']
+            self.assertIn('updated motion-enabled', rejected['structuredContent']['message'])
+            self.assertEqual([entry.args[1] for entry in transport.call_args_list],
+                             ['capabilities', 'capabilities'])
+        with patch('tools.aspire_system2_mcp.host_call') as transport:
+            self.assertTrue(rpc(request, path, False, task='L2-01')['result']['isError'])
+            self.assertTrue(rpc(request, path, True, task='L3-01')['result']['isError'])
+            transport.assert_not_called()
 
     def test_l2_01_rejects_motion_with_a_host_without_the_attended_handoff(self):
         host = {'ok': True, 'protocol': 2, 'motion_arm': 'right',
