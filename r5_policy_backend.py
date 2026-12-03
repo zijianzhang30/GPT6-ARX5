@@ -21,7 +21,6 @@ from policy_trajectory import PolicyTrajectory, debit_trajectory, preview_trajec
 
 
 GRIPPER_SETTLE_TOLERANCE_RAW = .15
-REVIEWED_GRIPPER_CLOSE_TOLERANCE_RAW = .20
 
 
 # Bound the post-playback wait while leaving time for a powered hold and fresh capture.
@@ -459,9 +458,6 @@ class R5PolicyBackend:
             if "gripper_raw" in target:
                 recent = [g for stamp, g in grips if now-stamp <= .6]
                 delta = target["gripper_raw"]-initial["gripper_target_raw"]
-                position_tolerance = (REVIEWED_GRIPPER_CLOSE_TOLERANCE_RAW
-                                      if self.stationary_arrival and delta < 0
-                                      else GRIPPER_SETTLE_TOLERANCE_RAW)
                 measured_delta = state["gripper_raw"]-initial["gripper_raw"]
                 progress = (measured_delta/delta
                             if abs(delta) > .01 else 1)
@@ -473,7 +469,7 @@ class R5PolicyBackend:
                     and abs(measured_delta) <= GRIPPER_SETTLE_TOLERANCE_RAW)
                 grip_ok = (len(recent) >= 5 and max(recent)-min(recent) <= .02
                            and abs(state["gripper_command_raw"]-target["gripper_raw"]) <= .01
-                           and abs(state["gripper_raw"]-target["gripper_raw"]) <= position_tolerance
+                           and abs(state["gripper_raw"]-target["gripper_raw"]) <= GRIPPER_SETTLE_TOLERANCE_RAW
                            and (progress >= .5 or within_deadband))
             trace[-1]['checks'] = {'arm_ok': bool(arm_ok), 'command_ok': bool(command_ok),
                                    'grip_ok': bool(grip_ok)}
