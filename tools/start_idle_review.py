@@ -32,6 +32,8 @@ def main():
     require_idle({side: client.state() for side, client in clients.items()})
     host = str(Path(__file__).with_name('single_policy_review.py' if args.arm else 'held_policy_review.py').resolve())
     mode_args = ['--arm', args.arm] if args.arm else ['--prepare-idle']
+    if args.arm is None:
+        os.environ.setdefault('R5_WORKBENCH_STAGE_TIMING', '1')
     # A file-backed launcher preserves the PTY. A `python - <<...` heredoc does not.
     os.execv(sys.executable, [sys.executable, '-u', host, *mode_args,
                              '--url', args.url, *remaining])

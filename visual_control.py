@@ -194,8 +194,11 @@ class WorkbenchClient:
             headers[TRACE_HEADER] = trace_id
         request = urllib.request.Request(self.base+path,
             data=None if data is None else json.dumps(data, allow_nan=False).encode(), headers=headers)
+        operation = f'client {request.get_method()} {path}'
+        if traced and isinstance(data, dict):
+            operation += f" action={data.get('action')!r}"
         try:
-            with trace_request(trace_id), log_stages(f'client {request.get_method()} {path}', enabled=traced) as timings:
+            with trace_request(trace_id), log_stages(operation, enabled=traced) as timings:
                 with time_stage(timings, 'http_headers'):
                     response = self.opener.open(request, timeout=timeout)
                 with response, time_stage(timings, 'http_body'):
