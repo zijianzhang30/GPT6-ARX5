@@ -379,5 +379,5 @@ class Controller:
                 'gripper_mm': self.grip, 'gripper_target_mm': self.grip_target,
                 'points': points.tolist(), 'frames': [f.tolist() for f in frames],
                 'near_singular': bool(singular_values[-1] < .008),
-                'message': self.message, 'events': self.events, 'poses': self.poses,
+                'message': self.message, 'events': self.events.copy(), 'poses': self.poses.copy(),
                 'owner': self.owner, 'lease_ms': round(LEASE*1000)}

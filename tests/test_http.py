@@ -3,7 +3,10 @@ import threading
 import unittest
 import urllib.request
 import urllib.error
-from app import Workbench
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+from app import Handler, Workbench
 
 class FakeCameras:
     def __init__(self):
@@ -45,6 +48,32 @@ class HTTP(unittest.TestCase):
         self.assertEqual([entry.levelname for entry in access.records], ['DEBUG', 'INFO'])
         self.assertIn("path='/api/state' status=200", access.output[0])
         self.assertNotIn('secret=hidden', '\n'.join(access.output))
+
+    def test_slow_state_response_does_not_block_heartbeat(self):
+        self.post({'action': 'enable', 'client': 'test'})
+        entered = threading.Event()
+        release = threading.Event()
+        original_send = Handler.send
+
+        def slow_state_response(handler, *args, **kwargs):
+            if handler.command == 'GET' and handler.path == '/api/state':
+                entered.set()
+                release.wait(2)
+            return original_send(handler, *args, **kwargs)
+
+        def read_state():
+            with self.opener.open(self.base + '/api/state', timeout=3) as response:
+                return json.load(response)
+
+        with patch.object(Handler, 'send', slow_state_response), ThreadPoolExecutor(2) as pool:
+            snapshot = pool.submit(read_state)
+            try:
+                self.assertTrue(entered.wait(1))
+                heartbeat = pool.submit(self.post, {'action': 'heartbeat', 'client': 'test'})
+                self.assertTrue(heartbeat.result(timeout=.25)['enabled'])
+            finally:
+                release.set()
+            self.assertTrue(snapshot.result(timeout=1)['simulation'])
     def test_camera_frames_are_same_origin(self):
         for key in ('gemini','external'):
             response=self.opener.open(f'{self.base}/api/cameras/{key}/frame.jpg')

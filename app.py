@@ -135,11 +135,12 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == '/api/state':
             operation = f'upstream port={self.server.server_port} GET /api/state'
-            with trace_request(self.headers.get(TRACE_HEADER)), log_stages(operation) as timings, ExitStack() as locks:
-                with time_stage(timings, 'lock_wait'):
-                    locks.enter_context(self.server.lock)
-                with time_stage(timings, 'snapshot'):
-                    state = self.server.controller.snapshot()
+            with trace_request(self.headers.get(TRACE_HEADER)), log_stages(operation) as timings:
+                with ExitStack() as locks:
+                    with time_stage(timings, 'lock_wait'):
+                        locks.enter_context(self.server.lock)
+                    with time_stage(timings, 'snapshot'):
+                        state = self.server.controller.snapshot()
                 with time_stage(timings, 'response'):
                     return self.send(200, state)
         parts = path.split('/')
