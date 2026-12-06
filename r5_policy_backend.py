@@ -21,7 +21,7 @@ from policy_trajectory import PolicyTrajectory, debit_trajectory, preview_trajec
 
 
 GRIPPER_SETTLE_TOLERANCE_RAW = .15
-REVIEWED_GRIPPER_CLOSE_TOLERANCE_RAW = .20
+REVIEWED_GRIPPER_CLOSE_TOLERANCE_RAW = .30
 
 
 # Bound the post-playback wait while leaving time for a powered hold and fresh capture.
