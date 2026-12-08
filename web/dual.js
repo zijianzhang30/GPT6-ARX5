@@ -52,7 +52,7 @@ function enableDualUI(recordingArm){
   }
   $('active-arm').onchange=()=>{
     const requested=$('active-arm').value;
-    if(state?.enabled||state?.robot_status==='initializing'||inFlightCommands||$('dialog').open){$('active-arm').value=selectedArm;toast('请先结束当前操作并失能，再切换机械臂。');return;}
+    if(state?.enabled||state?.robot_status==='initializing'||inFlightCommands||manualJogStarting||$('dialog').open){$('active-arm').value=selectedArm;toast('请先结束当前操作并失能，再切换机械臂。');return;}
     release();selectedArm=requested;state=null;lastOk=0;dirty.clear();gripDirty=false;savedSignature='';eventSignature='';
     for(let i=0;i<6;i++)for(const p of ['joint','cart']){$(`${p}-target-${i}`).value='';$(`${p}-actual-${i}`).textContent='—';}
     $('grip-input').value='';$('grip-value').textContent='—';$('grip-percent').textContent='—';

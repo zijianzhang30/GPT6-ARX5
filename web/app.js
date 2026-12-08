@@ -5,6 +5,17 @@ const client = crypto.randomUUID();
 let state = null, selected = 0, keys = new Set(), held = null, busy = false, lastOk = 0;
 let dirty = new Set(), gripDirty = false, toastTimer, dragging = null;
 let dualMode = false, selectedArm = 'right', inFlightCommands = 0;
+const MANUAL_JOG_SPEED = .10;
+const CARTESIAN_JOG_KEYS = [
+  ['KeyW','KeyS'], ['KeyA','KeyD'], ['KeyR','KeyF'],
+  ['KeyI','KeyK'], ['KeyJ','KeyL'], ['KeyU','KeyO'],
+];
+const returnPanel = $('return-start');
+const returnJoints = JSON.parse(returnPanel.dataset.jointsDeg);
+const RETURN_TOLERANCE_DEG = .5;
+let manualJogMode = false, manualJogStarting = false, manualJogInterrupted = false;
+let manualJogReleasePending = false;
+let returnRun = null, returnMessage = '';
 function controlPath(endpoint, arm=selectedArm) {
   if (!dualMode) return `/api/${endpoint}`;
   if (endpoint === 'command') return `/api/arms/${arm}/${workbenchArms[arm].channel}/command`;
@@ -26,6 +37,10 @@ document.addEventListener('visibilitychange',()=>{for(const feed of cameraFeeds.
 window.addEventListener('pagehide',()=>{for(const feed of cameraFeeds.values())feed.stop('页面已关闭',true);});
 function toast(text) { $('toast').textContent = text; $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').hidden = true, 4200); }
 async function api(data, stopTrigger) {
+  if (data.action === 'return_start') {
+    if (!returnRun) return null;
+    data = {action:'target', joints_deg:returnJoints};
+  } else if (manualJogMode && data.action === 'target') return null;
   const arm=selectedArm; inFlightCommands++;
   try {
     const headers = {'Content-Type':'application/json','X-Control-Token':token};
@@ -33,12 +48,110 @@ async function api(data, stopTrigger) {
     const response = await fetch(controlPath('command',arm), {method:'POST', headers, body:JSON.stringify({...data, client}), signal:AbortSignal.timeout(1600)});
     const value = await response.json();
     if (!response.ok) throw new Error(value.error || '操作失败');
-    if(arm===selectedArm){render(value);lastOk=Date.now();} return value;
+    if(arm===selectedArm){lastOk=Date.now();render(value);} return value;
   } catch (e) { toast(e.message); return null; }
   finally { inFlightCommands--; }
 }
 function release() { keys.clear(); held = null; document.querySelectorAll('.held').forEach(e=>e.classList.remove('held')); }
-async function stop(trigger) { release(); await api({action:'stop'}, trigger); }
+async function stop(trigger) {
+  release();
+  if (returnRun) {
+    returnRun = null;
+    returnMessage = '回位已暂停';
+  }
+  if (manualJogMode) {
+    manualJogInterrupted = true;
+    manualJogReleasePending = false;
+    renderControlMode();
+  }
+  await api({action:'stop'}, trigger);
+}
+function manualJogReady(s=state) {
+  return !returnRun && !manualJogStarting && !manualJogInterrupted && s?.enabled && s.owner === client &&
+    s.control_state === 'active' && !s.policy_trajectory_active &&
+    (s.simulation || s.model_ready) && s.mode === 'cartesian' &&
+    s.frame === 'base' && s.speed === MANUAL_JOG_SPEED;
+}
+function returnGoalMatches(s=state) {
+  return s && selectedArm === returnPanel.dataset.arm &&
+    (s.simulation || s.channel === returnPanel.dataset.channel);
+}
+function returnFeedbackReady(s) {
+  return s.simulation || (s.robot_status === 'ready' && s.model_ready && !s.error_codes?.length &&
+    Number.isFinite(s.feedback_age_ms) && s.feedback_age_ms < 150 &&
+    Number.isFinite(s.rx_age_ms) && s.rx_age_ms < 150 && !s.worker_fault_reason);
+}
+function returnError(joints) {
+  if (joints?.length !== 6 || !joints.every(Number.isFinite)) return Infinity;
+  return Math.max(...returnJoints.map((angle,i)=>Math.abs(angle-joints[i])));
+}
+function canReturnToStart(s=state) {
+  return manualJogMode && manualJogReady(s) && returnGoalMatches(s) && returnFeedbackReady(s) &&
+    !held && !manualJogReleasePending && !s.moving && !s.tracking_limited &&
+    Number.isFinite(returnError(s.joints_deg)) && returnError(s.joints_deg) > RETURN_TOLERANCE_DEG &&
+    returnJoints.every((angle,i)=>s.lower_deg[i] <= angle && angle <= s.upper_deg[i]);
+}
+function renderReturnStart() {
+  returnPanel.hidden = !manualJogMode || !returnGoalMatches();
+  const button = $('return-start-button');
+  button.disabled = !canReturnToStart();
+  if (returnPanel.hidden) return;
+  const message = returnRun ? '正在低速返回起点' :
+    returnMessage || (returnError(state.joints_deg) <= RETURN_TOLERANCE_DEG ? '右臂已在起点' : '右臂起点已记录');
+  const status = $('return-start-status');
+  if (status.textContent !== message) status.textContent = message;
+}
+function checkReturnProgress(s) {
+  if (!returnRun) return;
+  if (!s.enabled || s.owner !== client) {
+    returnRun = null;
+    returnMessage = '回位已中止，请检查控制状态';
+  } else if (!returnGoalMatches(s) || !returnFeedbackReady(s) || s.control_state !== 'active' ||
+             s.policy_trajectory_active) {
+    void stop('return_feedback_lost');
+    returnMessage = '回位条件中断，已请求暂停';
+  } else if (!s.moving && returnError(s.target_deg) <= .01 &&
+             returnError(s.joints_deg) <= RETURN_TOLERANCE_DEG) {
+    returnRun = null;
+    returnMessage = '已返回起点';
+  } else if (Date.now() > returnRun.deadline) {
+    void stop('return_timeout');
+    returnMessage = '回位超时，已请求暂停';
+  }
+}
+$('return-start-button').onclick = async () => {
+  if (!canReturnToStart() || document.hidden || !document.hasFocus()) return;
+  const maxSpeed = 30 * MANUAL_JOG_SPEED;
+  const run = {deadline:Date.now() + (returnError(state.joints_deg)/maxSpeed + 5)*1000};
+  returnRun = run;
+  renderControlMode();
+  const accepted = await api({action:'return_start'});
+  if (!accepted && returnRun === run) {
+    await stop('return_request_failed');
+    returnMessage = '回位指令未确认，已请求暂停';
+    renderControlMode();
+  }
+};
+async function startManualJog() {
+  if (!state || state.enabled || manualJogStarting || document.hidden || !document.hasFocus() ||
+      (!state.simulation && !state.model_ready)) return;
+  manualJogStarting = true;
+  manualJogInterrupted = false;
+  manualJogReleasePending = false;
+  $('enable').disabled = true;
+  if (dualMode) $('active-arm').disabled = true;
+  try {
+    const configured = await api({action:'settings', mode:'cartesian', frame:'base', speed:MANUAL_JOG_SPEED});
+    if (!configured || configured.enabled || manualJogInterrupted || document.hidden || !document.hasFocus()) return;
+    const enabled = await api({action:'enable'});
+    if (enabled?.enabled && (manualJogInterrupted || document.hidden || !document.hasFocus())) {
+      await stop('window_blur');
+    }
+  } finally {
+    manualJogStarting = false;
+    if (state) render(state);
+  }
+}
 function showDialog(html) { release(); if(state?.enabled)stop('dialog'); $('dialog-content').innerHTML = html; $('dialog').showModal(); }
 function editable() { return ['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName) || $('dialog').open; }
 function drawRows(prefix, labels, units) {
@@ -48,63 +161,166 @@ function drawRows(prefix, labels, units) {
 drawRows('joint',['J1 · 基座','J2 · 肩部','J3 · 肘部','J4 · 腕部','J5 · 腕部','J6 · 腕部'],Array(6).fill('°'));
 drawRows('cart',['X','Y','Z','Roll · 滚转','Pitch · 俯仰','Yaw · 偏航'],['mm','mm','mm','°','°','°']);
 document.querySelectorAll('.axis-meta').forEach(el=>el.onclick=()=>{selected=Number(el.parentElement.dataset.row.split('-')[1]);});
+function beginJog(button, source) {
+  release();
+  const direction = button.dataset.grip ? {grip:Number(button.dataset.grip)} :
+    {axis:Number(button.dataset.axis), sign:Number(button.dataset.sign)};
+  held = {...direction, ...source, label:button.getAttribute('aria-label')};
+  if (held.axis !== undefined) selected = held.axis;
+  button.classList.add('held');
+  if (manualJogMode) {
+    returnMessage = '';
+    renderControlMode();
+    void cycle();
+  }
+}
+function finishJog() {
+  release();
+  if (manualJogMode) {
+    manualJogReleasePending = true;
+    renderControlMode();
+    void cycle();
+  }
+}
 for (const button of document.querySelectorAll('.jog')) {
   button.addEventListener('pointerdown', event=>{
     if(!state?.enabled || button.disabled) return;
-    event.preventDefault(); release(); button.setPointerCapture(event.pointerId);
-    held = button.dataset.grip ? {grip:Number(button.dataset.grip)} : {axis:Number(button.dataset.axis),sign:Number(button.dataset.sign)};
-    if(held.axis!==undefined) selected=held.axis;
-    button.classList.add('held');
+    if (manualJogMode && (!manualJogReady() || !event.isPrimary || event.button !== 0 ||
+        held || document.hidden || !document.hasFocus())) return;
+    event.preventDefault();
+    button.setPointerCapture(event.pointerId);
+    beginJog(button, {pointerId:event.pointerId});
   });
-  for (const name of ['pointerup','pointercancel','lostpointercapture']) button.addEventListener(name,release);
+  for (const name of ['pointerup','pointercancel','lostpointercapture']) button.addEventListener(name,event=>{
+    if (manualJogMode && held?.pointerId !== event.pointerId) return;
+    finishJog();
+  });
 }
 $('connect').onclick=()=>{showDialog(`<h2>连接真实机械臂</h2><p>厂商 SDK 会使能电机并执行初始化，其中包含回零行为。连接后模型显示实测关节状态。</p><p>请确认机械臂工作区空旷，手远离关节和夹爪。初始化过程中网页暂停无法中断厂商构造函数；需要能够使用设备电源/急停。</p><button id="confirm-connect" class="primary">连接并初始化机械臂</button>`);$('confirm-connect').onclick=async()=>{$('dialog').close();await api({action:'connect',acknowledge_initialization:true});};};
 $('disconnect').onclick=()=>api({action:'disconnect'});
-$('enable').onclick=()=>state?.enabled?stop('enable_toggle'):api({action:'enable'});
+$('enable').onclick=()=>state?.enabled?stop('enable_toggle'):manualJogMode?startManualJog():api({action:'enable'});
 $('stop').onclick=()=>stop('stop_button');
 $('reset').onclick=async()=>{dirty.clear();gripDirty=false;await api({action:'reset'});};
 $('speed').oninput=()=>{$('speed-value').textContent=$('speed').value+'%';};
 $('speed').onchange=()=>api({action:'settings',speed:Number($('speed').value)/100});
 $('frame').onchange=()=>{release();api({action:'settings',frame:$('frame').value});};
-async function changeMode(mode){release();dirty.clear();selected=0;await api({action:'settings',mode});}
+async function changeMode(mode) {
+  if (mode === 'manual-jog' && manualJogMode) return;
+  if (mode === 'manual-jog' || manualJogMode) {
+    if (manualJogStarting || inFlightCommands || state?.enabled || state?.robot_status === 'initializing') {
+      toast('请先暂停当前控制，再切换低速点动模式。');
+      return;
+    }
+    release(); dirty.clear(); gripDirty=false; selected=0;
+    if (mode === 'manual-jog') {
+      manualJogMode = true;
+      if (state) render(state); else renderControlMode();
+      return;
+    }
+    if (!(await api({action:'settings',mode}))) return;
+    manualJogMode = false;
+    render(state);
+    return;
+  }
+  release();dirty.clear();selected=0;await api({action:'settings',mode});
+}
 $('joint-tab').onclick=()=>changeMode('joint'); $('cart-tab').onclick=()=>changeMode('cartesian');
+$('manual-jog-tab').onclick=()=>changeMode('manual-jog');
 function getTargets(prefix){return Array.from({length:6},(_,i)=>{const el=$(prefix+'-target-'+i);if(el.value.trim()==='')throw new Error('目标不能为空');return Number(el.value);});}
 $('apply-joints').onclick=async()=>{try {const r=await api({action:'target',joints_deg:getTargets('joint')});if(r)dirty.clear();}catch(e){toast(e.message);}};
 $('apply-pose').onclick=async()=>{try {const r=await api({action:'target',pose:getTargets('cart')});if(r)dirty.clear();}catch(e){toast(e.message);}};
 $('gripper').oninput=()=>{gripDirty=true;$('grip-input').value=$('gripper').value;};
 $('grip-input').oninput=()=>{gripDirty=true;$('gripper').value=$('grip-input').value;};
 $('apply-grip').onclick=async()=>{if($('grip-input').value==='')return toast('请输入夹爪开口');const r=await api({action:'target',[state.simulation?'gripper_mm':'gripper_raw']:Number($('grip-input').value)});if(r)gripDirty=false;};
-$('keyboard').onchange=release;
+$('keyboard').onchange=finishJog;
 $('help').onclick=()=>showDialog(`<h2>让每一次按键都有把握。</h2><p>先启用控制，再勾选「启用键盘点动」。按住持续移动，松开停止。输入数字时不会触发移动。</p><table><tr><td><kbd>Space</kbd> / <kbd>Esc</kbd></td><td>暂停并取消待执行动作</td></tr><tr><td><kbd>1</kbd>–<kbd>6</kbd></td><td>选择当前模式的控制轴</td></tr><tr><td><kbd>↑</kbd> / <kbd>↓</kbd></td><td>选中轴增加 / 减少</td></tr><tr><td><kbd>W S</kbd> / <kbd>A D</kbd> / <kbd>R F</kbd></td><td>末端模式：X / Y / Z</td></tr><tr><td><kbd>I K</kbd> / <kbd>J L</kbd> / <kbd>U O</kbd></td><td>末端模式：Rx / Ry / Rz</td></tr><tr><td><kbd>[</kbd> / <kbd>]</kbd></td><td>夹爪闭合 / 张开</td></tr></table><p>切出窗口自动暂停。不同坐标系下旋转效果不同；姿态输入使用基座坐标系的 Roll / Pitch / Yaw。</p>`);
 $('hardware-info').onclick=()=>showDialog(`<h2>实机连接与反馈</h2><p>CAN 接口：${state?.channel||'can0'}。点击「连接机械臂」会调用厂商 SDK 初始化。带夹爪从臂使用 type=0。</p><p>六关节模型由 SDK 实际关节反馈驱动；目标单独显示。夹爪使用 SDK 原始位置值，毫米开口尚未标定。</p><p>控制失联会请求 SDK 保护模式。保护模式可能不保持姿态，不是物理急停。初始化由厂商库内部完成。</p>`);
 $('close-dialog').onclick=()=>$('dialog').close();
 $('dialog').addEventListener('click',e=>{if(e.target===$('dialog'))$('dialog').close();});
 $('save-pose').onclick=()=>{showDialog(`<h2>保存当前的位置</h2><p>记录六关节角度和夹爪开口，位置保留在本次服务会话中。可导出 JSON 备份。</p><form id="save-form"><label for="pose-name">位置名称</label><input id="pose-name" maxlength="40" placeholder="例如：观察位置" autofocus><button class="primary" type="submit">保存位置</button></form>`);$('save-form').onsubmit=async e=>{e.preventDefault();const r=await api({action:'save_pose',name:$('pose-name').value});if(r)$('dialog').close();};};
 $('export').onclick=()=>{const data={model:'R5',mode:'simulation',units:{joints:'degrees',gripper:'mm_simulated'},poses:state?.poses||[]};const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));a.download='r5-positions.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);};
+function manualJogKey(event) {
+  const code = event.code;
+  let button;
+  if (code === 'BracketLeft' || code === 'BracketRight') {
+    button = document.querySelector(`[data-grip="${code === 'BracketLeft' ? -1 : 1}"]`);
+  } else {
+    const arrow = code === 'ArrowUp' || code === 'ArrowDown';
+    const axis = arrow ? selected : CARTESIAN_JOG_KEYS.findIndex(pair=>pair.includes(code));
+    if (axis < 0) return;
+    const sign = arrow ? (code === 'ArrowUp' ? 1 : -1) :
+      (CARTESIAN_JOG_KEYS[axis][0] === code ? 1 : -1);
+    button = document.querySelector(`#cart-rows [data-axis="${axis}"][data-sign="${sign}"]`);
+  }
+  event.preventDefault();
+  if (!event.repeat && !held && !button.disabled && manualJogReady() &&
+      !document.hidden && document.hasFocus()) beginJog(button, {keyCode:code});
+}
 window.addEventListener('keydown', e=>{
   if((e.code==='Escape'||(e.code==='Space'&&!editable()))&&!$('dialog').open){e.preventDefault();stop(e.code==='Escape'?'escape_key':'space_key');return;}
   if(e.key==='?'&&!editable()){e.preventDefault();$('help').click();return;}
   if(editable()||!$('keyboard').checked||!state?.enabled)return;
-  if(/^Digit[1-6]$/.test(e.code)){selected=Number(e.code.slice(-1))-1;e.preventDefault();return;}
+  if (manualJogMode && (e.ctrlKey || e.altKey || e.metaKey)) return;
+  if(/^Digit[1-6]$/.test(e.code)){if(!held)selected=Number(e.code.slice(-1))-1;e.preventDefault();return;}
+  if (manualJogMode) {manualJogKey(e);return;}
   const valid=['ArrowUp','ArrowDown','KeyW','KeyS','KeyA','KeyD','KeyR','KeyF','KeyI','KeyK','KeyJ','KeyL','KeyU','KeyO','BracketLeft','BracketRight'];
   if(valid.includes(e.code)){e.preventDefault();keys.add(e.code);}
 });
-window.addEventListener('keyup',e=>keys.delete(e.code));
-window.addEventListener('blur',()=>{release();if(state?.enabled&&state.owner===client)stop('window_blur');});
-document.addEventListener('visibilitychange',()=>{if(document.hidden){release();if(state?.enabled&&state.owner===client)stop('page_hidden');}});
-document.addEventListener('focusin',e=>{if(['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName))release();});
+window.addEventListener('keyup',e=>{
+  keys.delete(e.code);
+  if (manualJogMode && held?.keyCode === e.code) finishJog();
+});
+function suspendPage(trigger) {
+  release();
+  if (manualJogStarting) manualJogInterrupted = true;
+  if (state?.enabled && state.owner === client) void stop(trigger);
+}
+window.addEventListener('blur',()=>suspendPage('window_blur'));
+window.addEventListener('pagehide',()=>{if(manualJogMode) suspendPage('page_hidden');});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)suspendPage('page_hidden');});
+document.addEventListener('focusin',e=>{
+  if (['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName)) finishJog();
+});
 function commandVector(){const jog=[0,0,0,0,0,0];let gripper=0;
-  if(held){if(held.grip)gripper=held.grip;else jog[held.axis]=held.sign;}
-  if(!editable()&&$('keyboard').checked){
+  if(held&&(!manualJogMode||(manualJogReady()&&!manualJogReleasePending&&!document.hidden&&document.hasFocus()&&!$('dialog').open))){
+    if(held.grip)gripper=held.grip;else jog[held.axis]=held.sign;
+  }
+  if(!manualJogMode&&!editable()&&$('keyboard').checked){
     if(keys.has('ArrowUp'))jog[selected]+=1;if(keys.has('ArrowDown'))jog[selected]-=1;
-    if(state?.mode==='cartesian')for(const [i,a,b] of [[0,'KeyW','KeyS'],[1,'KeyA','KeyD'],[2,'KeyR','KeyF'],[3,'KeyI','KeyK'],[4,'KeyJ','KeyL'],[5,'KeyU','KeyO']]){if(keys.has(a))jog[i]+=1;if(keys.has(b))jog[i]-=1;}
+    if(state?.mode==='cartesian')for(const [i,[a,b]] of CARTESIAN_JOG_KEYS.entries()){if(keys.has(a))jog[i]+=1;if(keys.has(b))jog[i]-=1;}
     if(keys.has('BracketLeft'))gripper-=1;if(keys.has('BracketRight'))gripper+=1;
   }
   return {jog:jog.map(x=>Math.max(-1,Math.min(1,x))),gripper:Math.max(-1,Math.min(1,gripper))};
 }
+function renderControlMode() {
+  const mode = manualJogMode ? 'manual-jog' : state?.mode ?? 'joint';
+  const ready = manualJogMode && manualJogReady();
+  document.body.classList.toggle('manual-jog', manualJogMode);
+  $('joint-panel').hidden = mode !== 'joint';
+  $('cart-panel').hidden = mode === 'joint';
+  for (const [id, active] of [['joint-tab',mode==='joint'],['cart-tab',mode==='cartesian'],['manual-jog-tab',manualJogMode]]) {
+    $(id).classList.toggle('active', active);
+    $(id).setAttribute('aria-selected', String(active));
+  }
+  if (manualJogMode) {
+    if (!ready) release();
+    const enableLabel = dualMode ? `启用${workbenchArms[selectedArm].name}` : '启用控制';
+    const status = returnRun ? '正在返回起点，可按「暂停」取消。' : ready ? (held?.label ? `已按住「${held.label}」，松开停止。` :
+      '按住按钮或点动键移动，松开停止。') : `请确认机械臂就绪，再点击顶部「${enableLabel}」。`;
+    $('mode-hint').textContent = `基座坐标系 · 速度 ${Math.round(MANUAL_JOG_SPEED*100)}%。${status}`;
+  } else {
+    $('mode-hint').textContent = mode === 'joint' ? '按住 − / + 移动；直接输入角度后点击「执行目标」。' :
+      '平移 + 旋转，全部六维。选好坐标系后按住按钮点动。';
+  }
+  for (const el of document.querySelectorAll('.motion-action')) {
+    el.disabled = manualJogMode ? !ready || !el.matches('#cart-panel .jog, .gripper .jog') : !state?.enabled;
+  }
+  renderReturnStart();
+}
 let savedSignature='',eventSignature='';
 function render(s){state=s;
-  if(dualMode){$('active-arm-label').textContent=`${workbenchArms[selectedArm].name}的关节、夹爪和末端控制`;$('active-arm').disabled=!!s.enabled||s.robot_status==='initializing'||inFlightCommands>0;}
+  checkReturnProgress(s);
+  if(dualMode){$('active-arm-label').textContent=`${workbenchArms[selectedArm].name}的关节、夹爪和末端控制`;$('active-arm').disabled=!!s.enabled||s.robot_status==='initializing'||inFlightCommands>0||manualJogStarting;}
   const live=!s.simulation;
   $('mode-badge').textContent=live?'实机模式':'离线模拟';
   $('connect').hidden=!live;
@@ -112,12 +328,14 @@ function render(s){state=s;
   $('connect').textContent=s.robot_status==='initializing'?'初始化中…':dualMode?`连接${workbenchArms[selectedArm].name}`:'连接机械臂';
   $('disconnect').hidden=!live||!s.worker_running||s.robot_status==='initializing';
   $('reset').hidden=live;$('save-pose').hidden=live;$('export').hidden=live;
-  $('enable').disabled=live&&!s.model_ready;
+  $('enable').disabled=manualJogStarting||(live&&!s.model_ready);
+  $('enable').textContent=s.enabled?'控制已启用 · 点击暂停':dualMode?`启用${workbenchArms[selectedArm].name}`:'启用控制';
   $('backend-label').textContent=live?'实机后端 · '+(s.channel||'can0'):'离线模拟 · 不发送 CAN';
   $('grip-unit').textContent=live?'SDK 原始反馈':'mm · 模拟';
   $('grip-input-unit').textContent=live?'SDK':'mm';
   $('grip-description').textContent=live?'目标 0–5 为 SDK 原始单位；不是毫米。图中夹爪宽度为估计显示。':'0–80 mm 为模拟开口。';
   for(const id of ['gripper','grip-input']){$(id).max=live?5:80;$(id).step=live?.02:1;}
+  renderControlMode();
   if(live&&!s.model_ready){
     $('connection').textContent='● '+({disconnected:'机械臂未连接',initializing:'SDK 初始化中',waiting:'等待反馈',fault:'反馈故障',disconnecting:'正在断开'}[s.robot_status]||s.robot_status);
     $('notice').textContent=s.message;$('motion-state').textContent='等待真实反馈';$('grip-percent').textContent='—';
@@ -128,15 +346,11 @@ function render(s){state=s;
     return;
   }
 
-  $('enable').textContent=s.enabled?'控制已启用 · 点击暂停':dualMode?`启用${workbenchArms[selectedArm].name}`:'启用控制';
   $('motion-state').textContent=s.enabled?(s.moving?'移动中':'已启用 · 就绪'):'已暂停';
   $('connection').textContent=live?`● CAN RX ${s.rx_count} · ${s.rx_age_ms} ms`:'● 本地服务已连接';$('notice').textContent=s.message;
   $('speed-value').textContent=Math.round(s.speed*100)+'%';
   if(document.activeElement!==$('speed'))$('speed').value=s.speed*100;
   $('frame').value=s.frame;
-  const joint=s.mode==='joint';$('joint-panel').hidden=!joint;$('cart-panel').hidden=joint;
-  for(const [id,on] of [['joint-tab',joint],['cart-tab',!joint]]){$(id).classList.toggle('active',on);$(id).setAttribute('aria-selected',String(on));}
-  $('mode-hint').textContent=joint?'按住 − / + 移动；直接输入角度后点击「执行目标」。':'平移 + 旋转，全部六维。选好坐标系后按住按钮点动。';
   for(let i=0;i<6;i++){
     $('joint-actual-'+i).textContent=s.joints_deg[i].toFixed(1)+'°';
     $('joint-bounds-'+i).textContent=s.lower_deg[i].toFixed(1)+'° 至 '+s.upper_deg[i].toFixed(1)+'°'+(live?` · v ${s.velocity_deg[i].toFixed(1)}°/s · I ${s.currents[i].toFixed(2)}${s.command_deg?.[i]!=null?` · 下发 ${s.command_deg[i].toFixed(1)}° · 误差 ${s.tracking_error_deg[i].toFixed(1)}°${Math.abs(s.tracking_error_deg[i])>=2.9?' ⚠ 跟随滞后':''}`:''}`:'');
@@ -150,15 +364,47 @@ function render(s){state=s;
   for(const [i,id] of ['x-value','y-value','z-value'].entries())$(id).textContent=s.pose[i].toFixed(1);
   $('grip-value').textContent=live?s.gripper_raw.toFixed(3):s.gripper_mm.toFixed(1);$('grip-percent').textContent=live?'反馈 '+s.gripper_raw.toFixed(3):Math.round(s.gripper_mm/80*100)+'%';
   if(!gripDirty){const g=live?(s.gripper_target_raw??s.gripper_raw):s.gripper_target_mm;$('gripper').value=g;$('grip-input').value=g.toFixed(live?3:1);}
-  for(const el of document.querySelectorAll('.motion-action'))el.disabled=!s.enabled;
   $('reset').disabled=s.enabled;
   $('singularity').textContent=s.near_singular?'接近奇异位姿 · 建议关节控制':'工作范围：SDK 关节限位';
-  const signature=JSON.stringify(s.poses)+s.enabled;
+  const signature=JSON.stringify(s.poses)+s.enabled+manualJogMode;
   if(signature!==savedSignature){savedSignature=signature;const list=$('saved-list');list.replaceChildren();if(!s.poses.length){const p=document.createElement('p');p.className='muted';p.textContent='把调好的位置存下来，之后一键调用。';list.append(p);}
-    s.poses.forEach((pose,i)=>{const row=document.createElement('div');row.className='saved-item';const name=document.createElement('span');name.textContent=pose.name;const go=document.createElement('button');go.textContent='调用';go.disabled=!s.enabled;go.onclick=()=>api({action:'target',joints_deg:pose.joints_deg,gripper_mm:pose.gripper_mm});const del=document.createElement('button');del.textContent='删除';del.onclick=()=>api({action:'delete_pose',index:i});row.append(name,go,del);list.append(row);});}
+    s.poses.forEach((pose,i)=>{const row=document.createElement('div');row.className='saved-item';const name=document.createElement('span');name.textContent=pose.name;const go=document.createElement('button');go.textContent='调用';go.disabled=!s.enabled||manualJogMode;go.onclick=()=>api({action:'target',joints_deg:pose.joints_deg,gripper_mm:pose.gripper_mm});const del=document.createElement('button');del.textContent='删除';del.onclick=()=>api({action:'delete_pose',index:i});row.append(name,go,del);list.append(row);});}
   const es=JSON.stringify(s.events);if(es!==eventSignature){eventSignature=es;const list=$('events');list.replaceChildren();for(const item of [...s.events].reverse()){const div=document.createElement('div'),time=document.createElement('time');time.textContent=item.time;div.append(time,document.createTextNode(item.message));list.append(div);}}
 }
-async function cycle(){if(busy||document.hidden)return;busy=true;const arm=selectedArm;try{if(state?.enabled&&state.owner===client){await api({action:'heartbeat',...commandVector()});}else{const r=await fetch(controlPath('state',arm),{signal:AbortSignal.timeout(1500)});if(!r.ok)throw new Error();const value=await r.json();if(arm===selectedArm){render(value);lastOk=Date.now();}}}catch(e){release();$('connection').textContent='● 服务连接断开';$('notice').textContent='本地服务连接中断。请确认启动终端仍在运行。';$('enable').disabled=true;document.querySelectorAll('.motion-action').forEach(e=>e.disabled=true);}finally{busy=false;}}
+async function cycle() {
+  if (busy || document.hidden || manualJogStarting) return;
+  busy = true;
+  const arm = selectedArm;
+  try {
+    if (state?.enabled && state.owner === client && (!manualJogMode || !manualJogInterrupted)) {
+      const releasing = manualJogMode && manualJogReleasePending;
+      const result = await api({action:'heartbeat', ...commandVector()});
+      if (releasing && result) manualJogReleasePending = false;
+      if (!result && manualJogMode) {
+        release();
+        if (returnRun) {
+          returnRun = null;
+          returnMessage = '控制连接中断，回位已停止续发';
+        }
+        manualJogInterrupted = true;
+        renderControlMode();
+      }
+    } else {
+      const response = await fetch(controlPath('state',arm),{signal:AbortSignal.timeout(1500)});
+      if (!response.ok) throw new Error();
+      const value = await response.json();
+      if (arm === selectedArm) {lastOk=Date.now();render(value);}
+    }
+  } catch {
+    release();
+    $('connection').textContent='● 服务连接断开';
+    $('notice').textContent='本地服务连接中断。请确认启动终端仍在运行。';
+    $('enable').disabled=true;
+    document.querySelectorAll('.motion-action').forEach(el=>el.disabled=true);
+  } finally {
+    busy = false;
+  }
+}
 setInterval(cycle,80);cycle();setInterval(()=>{if(lastOk&&Date.now()-lastOk>1000){release();$('connection').textContent='● 服务连接断开';document.querySelectorAll('.motion-action').forEach(e=>e.disabled=true);}},250);
 // Project the actual URDF kinematic chain. This is a technical schematic, not a mesh or collision model.
 function project(p,w,h){const cy=Math.cos(camera.yaw),sy=Math.sin(camera.yaw),cp=Math.cos(camera.pitch),sp=Math.sin(camera.pitch);const v=[p[0]-.08,p[1],p[2]-.22];const u=cy*v[0]-sy*v[1],depth=sy*v[0]+cy*v[1];const scale=Math.min(w,h)*1.32*camera.zoom;return [w*.5+u*scale,h*.53-(cp*v[2]-sp*depth)*scale,sp*v[2]+cp*depth];}

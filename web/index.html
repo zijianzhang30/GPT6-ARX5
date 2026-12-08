@@ -34,11 +34,16 @@
 <div class="control-title"><div><span class="eyebrow">MANUAL CONTROL</span><h2>手动控制</h2></div><button id="hardware-info" class="quiet">实机接入说明</button></div>
 <div class="speed-box"><label for="speed">移动速度 <strong id="speed-value">25%</strong></label><input id="speed" type="range" min="5" max="100" step="5" value="25"><div><span>精细</span><span>快速</span></div></div>
 <div class="keyboard-toggle"><label><input type="checkbox" id="keyboard" checked> 启用键盘点动</label><span><kbd>1–6</kbd> 选轴 <kbd>↑↓</kbd> 移动</span></div>
-<div class="tabs" role="tablist" aria-label="控制模式"><button id="joint-tab" role="tab" aria-selected="true" class="active">关节 J1–J6</button><button id="cart-tab" role="tab" aria-selected="false">末端 XYZ / 姿态</button></div>
+<div class="tabs" role="tablist" aria-label="控制模式"><button id="joint-tab" role="tab" aria-selected="true" class="active">关节 J1–J6</button><button id="cart-tab" role="tab" aria-selected="false">末端 XYZ / 姿态</button><button id="manual-jog-tab" role="tab" aria-selected="false">低速点动</button></div>
 <div class="mode-hint" id="mode-hint">按住 − / + 移动；直接输入角度后点击「执行目标」。</div>
+<section id="return-start" class="return-start" data-arm="right" data-channel="can0" data-joints-deg="[0.448060,-0.644770,1.606460,-13.190680,-4.338591,-0.928906]" hidden>
+<button id="return-start-button" class="secondary" disabled>返回起点</button>
+<p id="return-start-status" role="status">右臂起点已记录</p>
+<small>空爪且回位路径清晰时使用。途中可按「暂停」。</small>
+</section>
 <section id="joint-panel"><div class="column-labels"><span>关节 / 实际角度</span><span>目标角度（°）</span></div><div id="joint-rows"></div><button id="apply-joints" class="wide secondary motion-action">执行关节目标</button></section>
 <section id="cart-panel" hidden><div class="frame-bar"><label for="frame">点动坐标系</label><select id="frame"><option value="base">基座坐标系</option><option value="tool">工具坐标系</option></select></div><div id="cart-rows"></div><button id="apply-pose" class="wide secondary motion-action">执行末端目标</button><p class="fine">输入框使用基座坐标系。旋转点动绕所选坐标轴；接近奇异点时建议切换关节控制。</p></section>
-<section class="gripper"><div class="small-head"><h2>夹爪 <span class="dof">第 7 自由度</span></h2><strong id="grip-percent">50%</strong></div><div class="grip-range"><span>闭合</span><input id="gripper" aria-label="夹爪目标开口" type="range" min="0" max="80" step="1" value="40"><span>张开</span></div><div class="grip-actions"><button class="jog motion-action" data-grip="-1">闭合 <kbd>[</kbd></button><div><input id="grip-input" aria-label="夹爪目标毫米" type="number" min="0" max="80" step="1" value="40"><span id="grip-input-unit">SDK</span></div><button class="jog motion-action" data-grip="1">张开 <kbd>]</kbd></button></div><button id="apply-grip" class="wide quiet motion-action">执行夹爪目标</button><p class="fine"><span id="grip-description">实机使用 SDK 原始目标 0–5；非毫米。模型夹爪开口为估计显示。</span></p></section>
+<section class="gripper"><div class="small-head"><h2>夹爪 <span class="dof">第 7 自由度</span></h2><strong id="grip-percent">50%</strong></div><div class="grip-range"><span>闭合</span><input id="gripper" aria-label="夹爪目标开口" type="range" min="0" max="80" step="1" value="40"><span>张开</span></div><div class="grip-actions"><button class="jog motion-action" data-grip="-1" aria-label="夹爪闭合">闭合 <kbd>[</kbd></button><div><input id="grip-input" aria-label="夹爪目标毫米" type="number" min="0" max="80" step="1" value="40"><span id="grip-input-unit">SDK</span></div><button class="jog motion-action" data-grip="1" aria-label="夹爪张开">张开 <kbd>]</kbd></button></div><button id="apply-grip" class="wide quiet motion-action">执行夹爪目标</button><p class="fine"><span id="grip-description">实机使用 SDK 原始目标 0–5；非毫米。模型夹爪开口为估计显示。</span></p></section>
 <p class="fine footer-note">按住移动，松开即停。切出窗口自动暂停。<br>界面暂停不是物理急停。</p>
 </aside>
 </main>
